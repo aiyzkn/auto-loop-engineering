@@ -230,6 +230,13 @@ function Get-RelPath {
     return [IO.Path]::GetRelativePath($Root, $Path).Replace('\', '/')
 }
 
+# フロントマターの真偽の値（paused・keep_session）。空・false・no・off・0 は偽、それ以外（true、理由の文など）は真
+function Test-FrontMatterFlag {
+    param([AllowEmptyString()][string]$Value)
+    $v = ([string]$Value).Trim().ToLowerInvariant()
+    return [bool]($v -and $v -notin @('false', 'no', 'off', '0'))
+}
+
 function Get-LoopTasks {
     param($Config, [string]$Project = '', [switch]$IncludeArchive)
     $root = Join-Path $Config.controlRepoPath 'projects'
@@ -255,6 +262,9 @@ function Get-LoopTasks {
                     heartbeat = & $get 'heartbeat_at'
                     updated   = & $get 'updated'
                     title     = & $get 'title'
+                    # 一時停止（利用者が付ける。着手・再開・自動起動の対象にしない）と、セッションを終わらせない印（見張りが閉じない）
+                    paused      = Test-FrontMatterFlag (& $get 'paused')
+                    keepSession = Test-FrontMatterFlag (& $get 'keep_session')
                     archived  = ($sub -eq 'archive')
                     path      = $f.FullName
                 }
@@ -995,7 +1005,7 @@ function Get-ExclusiveTasks {
     $acct = Get-RosterAccounts $Cfg
     $mine = Get-AgentAccount $acct $Me
     return @($Tasks | Where-Object {
-            $_.priority -in @('urgent', 'solo') -and $_.status -eq 'doing' -and $_.claimedBy -and
+            $_.priority -in @('urgent', 'solo') -and $_.status -eq 'doing' -and $_.claimedBy -and -not $_.paused -and
             ($_.claimedBy -eq $Me -or ($mine -and (Get-AgentAccount $acct $_.claimedBy) -eq $mine))
         })
 }
@@ -1146,8 +1156,9 @@ function Get-CurrentSession {
 #   記録の状態（Get-SessionActivity）が limit（上限の解除待ち）・waiting-input（入力待ち）・empty → 手放した
 #   working・stale（長いツールの実行・権限の確認待ちもありうる）→ 生きている
 #   記録が見つからない（プロセスは生きている）→ 確かめられないので、生きているとみなす（二重に進めるより安全）
+#   KeepSession（タスクに keep_session）: プロセスが動いていれば、上限の解除待ち・入力待ちでも生きているとみなす（そのセッションを保つ）
 function Test-SessionLive {
-    param($Mark, [double]$BusyMinutes = 15, [string]$ProjectsDir = (Get-ClaudeProjectsDir))
+    param($Mark, [double]$BusyMinutes = 15, [string]$ProjectsDir = (Get-ClaudeProjectsDir), [switch]$KeepSession)
     $sid = if ($Mark -and $Mark.PSObject.Properties['sessionId']) { [string]$Mark.sessionId } else { '' }
     if (-not $sid) { return [pscustomobject]@{ Live = $false; Reason = 'no-session'; SessionId = '' } }
     $procId = if ($Mark.PSObject.Properties['pid']) { [int]$Mark.pid } else { 0 }
@@ -1163,6 +1174,7 @@ function Test-SessionLive {
             }
             catch { }
         }
+        if ($KeepSession) { return [pscustomobject]@{ Live = $true; Reason = 'keep-session'; SessionId = $sid } }
     }
     $log = $null
     if (Test-Path -LiteralPath $ProjectsDir) {
@@ -1254,6 +1266,41 @@ function Get-HeldTasks {
     return [pscustomobject]@{ Held = $held; Summary = ($seen -join ' ') }
 }
 
+# auto-resume-global の置き場所（試験では AUTO_LOOP_AUTO_RESUME_HOME で差し替える）
+function Get-AutoResumeHome {
+    if ($env:AUTO_LOOP_AUTO_RESUME_HOME) { return $env:AUTO_LOOP_AUTO_RESUME_HOME }
+    return (Join-Path $HOME '.claude/auto-resume-global')
+}
+
+# keep_session のタスクを持つセッションの「保留」の印（auto-resume-global の state/hold/<セッション ID>.json）。
+# auto-resume-global は、印の pid が動いている間、上限の解除後にそのセッションを分岐（--fork-session）して再開しない
+# （元のセッションを保ったまま、別のセッションが同じタスクを進めないように）。auto-resume-global が無ければ書かない
+function Set-SessionHold {
+    param([Parameter(Mandatory)]$Session, [string]$Project = '', [string]$Task = '')
+    $ar = Get-AutoResumeHome
+    if (-not (Test-Path -LiteralPath $ar)) { return $false }
+    $dir = Join-Path $ar 'state/hold'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $h = [ordered]@{ sessionId = $Session.SessionId; pid = $Session.Pid; processStart = $Session.ProcessStart; project = $Project; task = $Task; at = (Get-NowIso); by = 'auto-loop keep_session' }
+    Write-LoopText (Join-Path $dir "$($Session.SessionId).json") ($h | ConvertTo-Json)
+    return $true
+}
+
+function Remove-SessionHold {
+    param([Parameter(Mandatory)][string]$SessionId)
+    $f = Join-Path (Get-AutoResumeHome) "state/hold/$SessionId.json"
+    if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+
+# TaskIds のうち、keep_session が付いた（done・dropped・保管済みでない）タスク。読めなければ $null
+function Get-KeepSessionTasks {
+    param($Config, [string[]]$TaskIds)
+    # 空の配列は、関数の戻り値にすると $null になる（「読めない」と区別できない）ので、カンマで包んで返す
+    if (-not @($TaskIds).Count) { return , @() }
+    try { $all = @(Get-LoopTasks $Config) } catch { return $null }
+    return , @($all | Where-Object { $_.id -in @($TaskIds) -and $_.keepSession -and $_.status -notin @('done', 'dropped') })
+}
+
 # セッションを終わらせてはいけない理由（無ければ ''）。セッションの記録（本体。再開元も）から探す:
 #   Skills のスキルを使った（Skill の呼び出しの input.skill。「プラグイン:名前」の名前の部分でも合わせる。/<スキル> と打った記録も）
 #   利用者が Phrases のどれかを書いた（利用者の入力だけ。ツールの結果・自動の通知・サブエージェントは見ない。大文字・小文字は区別しない）
@@ -1320,6 +1367,12 @@ function Get-CloseDecision {
     # long-run などのスキルを使った・利用者が「終了しないで」と書いたセッションは、終わらせない
     $keep = Get-KeepOpenReason -Paths $TranscriptPaths -Skills @($kick.keepOpenSkills) -Phrases @($kick.keepOpenPhrases)
     if ($keep) { return (& $r $false "keep-open（$keep。状態 $state）") }
+    # claim.ps1 で触れたタスクに keep_session が付いていれば、上限の解除待ち・入力の無い時間が続いても終わらせない
+    # （Chrome の拡張機能などをつないだセッションを保つため。タスクが done・dropped になれば、ふつうの判断に戻る）
+    $refs = @(Get-SessionTaskRefs $TranscriptPaths)
+    $ks = Get-KeepSessionTasks -Config $Config -TaskIds $refs
+    if ($null -eq $ks) { return (& $r $false "keep-session（タスクの状態を読めない。状態 $state）") }
+    if (@($ks).Count) { return (& $r $false "keep-session（keep_session のタスク: $((@($ks) | ForEach-Object { "$($_.id)=$($_.status)" }) -join ' ')。状態 $state）") }
     # ツールの実行中（試験などの長い実行）は、longToolMinutes までは「書かれない」で終わらせない
     if ($pending -and [double]$kick.longToolMinutes -gt 0 -and $quiet -lt [double]$kick.longToolMinutes) {
         return (& $r $false ('tool-running（ツールの実行中 {0:0} 分。longToolMinutes = {1}）' -f $quiet, $kick.longToolMinutes))
@@ -1330,7 +1383,6 @@ function Get-CloseDecision {
     if ([double]$kick.settledCloseMinutes -le 0 -or ($Source -eq 'resume' -and -not $kick.settledCloseResumed)) { return (& $r $false "$state（判断待ち・完了で終わらせない設定）") }
     if ($state -ne 'waiting-input') { return (& $r $false $state) }
     if ($quiet -lt [double]$kick.settledCloseMinutes) { return (& $r $false ('waiting-input（{0:0.0} 分）' -f $quiet)) }
-    $refs = @(Get-SessionTaskRefs $TranscriptPaths)
     if ($Source -eq 'resume' -and $refs.Count -eq 0) { return (& $r $false 'waiting-input（auto-loop のタスクに触れていない）') }
     $h = Get-HeldTasks -Config $Config -TaskIds $refs -SessionIds $SessionIds
     if ($null -eq $h) { return (& $r $false 'waiting-input（タスクの状態を読めない）') }

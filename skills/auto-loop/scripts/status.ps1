@@ -35,10 +35,12 @@ $rows = foreach ($t in $tasks) {
     $flag = ''
     if ($t.claimedBy -and $t.status -eq 'doing' -and $null -ne $age -and $age -gt $cfg.leaseHours) { $flag = 'stale' }
     if ($t.claimedBy -eq $me) { $flag = (@($flag, 'mine') | Where-Object { $_ }) -join ',' }
+    if ($t.paused) { $flag = (@($flag, 'paused') | Where-Object { $_ }) -join ',' }
+    if ($t.keepSession) { $flag = (@($flag, 'keep') | Where-Object { $_ }) -join ',' }
     [pscustomobject]@{
         project = $t.project; id = $t.id; status = $t.status; stage = $t.stage; priority = $t.priority; order = $t.order
         assignee = $t.assignee; claimedBy = $t.claimedBy; ageHours = $age; flag = $flag; title = $t.title
-        created = $t.created
+        created = $t.created; paused = $t.paused; keepSession = $t.keepSession
         sort = $(if ($order.ContainsKey($t.status)) { $order[$t.status] } else { 9 })
         prio = Get-PriorityRank $t.priority
         ord = Get-OrderKey $t.order
@@ -88,6 +90,8 @@ if ($exclusive.Count) { Write-Output ("緊急・単独の着手中（同じア�
 if ($rows.Count -gt 0) {
     $need = @($rows | Where-Object { $_.status -in @('waiting', 'review', 'blocked') })
     if ($need.Count) { Write-Output "人の対応が要る: $($need.Count) 件（waiting = 判断・承認待ち / review = マージ待ち / blocked = 外部の要因）" }
+    $pausedRows = @($rows | Where-Object { $_.paused })
+    if ($pausedRows.Count) { Write-Output "一時停止（paused）: $($pausedRows.Count) 件。着手・再開しない（利用者が paused を外すまで）" }
     $stale = @($rows | Where-Object { $_.flag -match 'stale' })
     if ($stale.Count) { Write-Output "stale: $($stale.Count) 件（印が $($cfg.leaseHours) 時間より古い。引き継ぎは利用者の指示を得てから）" }
 }

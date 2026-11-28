@@ -357,6 +357,27 @@ try {
     [IO.File]::WriteAllText($soloFile, ($soloOrig -replace '(?m)^status:.*$', 'status: dropped'), $utf8)
     [IO.File]::WriteAllText((Join-Path $a "projects/demo/tasks/$hiId.md"), ([IO.File]::ReadAllText((Join-Path $a "projects/demo/tasks/$hiId.md"), $utf8) -replace '(?m)^status:.*$', 'status: dropped'), $utf8)
 
+    Write-Output '9b. 一時停止（paused）'
+    $pz = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', '一時停止の件', '-Slug', 'paused', '-Priority', 'solo')
+    $pzId = (($pz.Text -split "`n")[0] -replace '^OK ', '').Trim()
+    $pzFile = Join-Path $a "projects/demo/tasks/$pzId.md"; $pzOrig = [IO.File]::ReadAllText($pzFile, $utf8)
+    Check 'ひな形に paused・keep_session の行がある' ($pzOrig -match '(?m)^paused:\s*$' -and $pzOrig -match '(?m)^keep_session:\s*$')
+    [IO.File]::WriteAllText($pzFile, ($pzOrig -replace '(?m)^paused:.*$', 'paused: 利用者の確認待ち'), $utf8)
+    Run 'a' 'sync.ps1' @('-Message', 'paused') | Out-Null
+    $pc = Run 'a' 'claim.ps1' @('claim', $pzId)
+    $pst = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
+    $pt = @($pst.tasks | Where-Object { $_.id -eq $pzId })[0]
+    $pstT = Run 'a' 'status.ps1' @('-NoPull')
+    Check 'paused のタスクは claim できない（終了コード 2）・一覧に paused が出る' ($pc.Code -eq 2 -and $pc.Text -match '一時停止' -and $pt.paused -and $pt.flag -match 'paused' -and $pstT.Text -match '一時停止（paused）: 1 件') "$($pc.Code) $($pc.Text) / $($pt | ConvertTo-Json -Compress)"
+    # 担当中（doing）の単独でも、一時停止なら exclusive に数えない
+    [IO.File]::WriteAllText($pzFile, ($pzOrig -replace '(?m)^paused:.*$', 'paused: true' -replace '(?m)^status:.*$', 'status: doing' -replace '(?m)^claimed_by:.*$', 'claimed_by: pc-a-claude'), $utf8)
+    $pex1 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
+    [IO.File]::WriteAllText($pzFile, ($pzOrig -replace '(?m)^paused:.*$', 'paused: false' -replace '(?m)^status:.*$', 'status: doing' -replace '(?m)^claimed_by:.*$', 'claimed_by: pc-a-claude'), $utf8)
+    $pex2 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
+    Check '一時停止の単独は exclusive に数えない（paused: false は一時停止でない）' (@($pex1.exclusive).Count -eq 0 -and @($pex2.exclusive).Count -eq 1 -and -not @($pex2.tasks | Where-Object { $_.id -eq $pzId })[0].paused) "$(@($pex1.exclusive).Count) / $(@($pex2.exclusive).Count)"
+    [IO.File]::WriteAllText($pzFile, ($pzOrig -replace '(?m)^status:.*$', 'status: dropped'), $utf8)
+    Run 'a' 'sync.ps1' @('-Message', 'paused done') | Out-Null
+
     Write-Output '10. 自動起動の判断（起こさない）'
     $arFake = Join-Path $root 'auto-resume-global'; $projFake = Join-Path $root 'claude-projects'
     New-Item -ItemType Directory -Force $projFake | Out-Null
@@ -825,6 +846,31 @@ try {
             Remove-Item $mFile -Force
             $de = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-none') -TranscriptPaths @() -WatchStartedAt (Get-Date)
             Check '記録がまだ無ければ、終わらせずに待つ（起動の直後）' (-not $de.Close -and $de.State -eq 'empty') $de.Reason
+            # keep_session: claim.ps1 で触れたタスクに付いていれば、記録が書かれなくても・入力待ちが続いても終わらせない
+            $fKeep = Join-Path $a "projects/demo/tasks/$idW.md"; $keepOrig = [IO.File]::ReadAllText($fKeep, $utf8)
+            [IO.File]::WriteAllText($iFile, "$recUser`n$recClaim`n$recDone`n", $utf8)
+            (Get-Item $iFile).LastWriteTime = (Get-Date).AddMinutes(-90)
+            $dq0 = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
+            [IO.File]::WriteAllText($fKeep, ($keepOrig -replace '(?m)^keep_session:.*$', 'keep_session: true' -replace '(?m)^status:.*$', 'status: waiting'), $utf8)
+            $dq1 = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
+            $dq2 = Get-CloseDecision -Config $cfgW -Source resume -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
+            [IO.File]::WriteAllText($fKeep, ($keepOrig -replace '(?m)^keep_session:.*$', 'keep_session: true' -replace '(?m)^status:.*$', 'status: done'), $utf8)
+            $dq3 = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
+            Check 'keep_session のタスクに触れたセッションは終わらせない（done になれば、ふつうの判断に戻る）' ($dq0.Close -and $dq0.Reason -match '^idle-close' -and -not $dq1.Close -and $dq1.Reason -match "^keep-session.*$([regex]::Escape($idW))=waiting" -and -not $dq2.Close -and $dq2.Reason -match '^keep-session' -and $dq3.Close) "$($dq0.Reason) / $($dq1.Reason) / $($dq2.Reason) / $($dq3.Reason)"
+            [IO.File]::WriteAllText($fKeep, $keepOrig, $utf8)
+            # keep_session: 印のセッションのプロセスが動いていれば、入力待ちでも「生きている」（ほかのセッションが担当を取らない）
+            [IO.File]::WriteAllText($iFile, "$recUser`n$recDone`n", $utf8)
+            (Get-Item $iFile).LastWriteTime = (Get-Date).AddMinutes(-90)
+            $mkK = [pscustomobject]@{ sessionId = 'cw-i'; pid = $PID }
+            $lk0 = Test-SessionLive $mkK; $lk1 = Test-SessionLive $mkK -KeepSession
+            $lk2 = Test-SessionLive ([pscustomobject]@{ sessionId = 'cw-i'; pid = $h2.Id }) -KeepSession
+            Check 'keep_session なら、プロセスが動いている間は入力待ちでも生きているとみなす（終わっていれば手放した）' (-not $lk0.Live -and $lk0.Reason -eq 'waiting-input' -and $lk1.Live -and $lk1.Reason -eq 'keep-session' -and -not $lk2.Live) "$($lk0.Reason) / $($lk1.Reason) / $($lk2.Reason)"
+            # 保留の印（auto-resume-global の state/hold）。auto-resume-global が無ければ書かない
+            $holdF = Join-Path $arFake 'state/hold/cw-hold.json'
+            $hs = Set-SessionHold ([pscustomobject]@{ SessionId = 'cw-hold'; Pid = $PID; ProcessStart = '' }) 'demo' $idW
+            $hsOk = (Test-Path $holdF) -and ((Get-Content $holdF -Raw | ConvertFrom-Json).task -eq $idW)
+            Remove-SessionHold 'cw-hold'
+            Check '保留の印を書き・消す（auto-resume-global の state/hold）' ($hs -and $hsOk -and -not (Test-Path $holdF)) "$hs $hsOk"
             # 再開したセッションの一覧（auto-resume-global の state/running の印。pid が動いているものだけ）
             $h3 = & $newHost; $hostsW += $h3
             $runW = Join-Path $arFake 'state/running'; New-Item -ItemType Directory -Force $runW | Out-Null

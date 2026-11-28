@@ -303,8 +303,18 @@ if (-not $Force -and $Trigger -notin @('weekly', 'now') -and $null -ne $since -a
 $pull = Update-ControlRepo $cfg
 $pullNote = if ($pull.Ok) { '' } else { "。指令リポジトリを取り込めなかった（$($pull.Reason)）ので手元の版で判断" }
 $pullNote += $idleNote
-$tasks = @(Get-LoopTasks $cfg)
+$allTasks = @(Get-LoopTasks $cfg)
+# 一時停止（paused）のタスクは、やることに数えない（着手・再開・即時実行のどれでも起こさない）
+$tasks = @($allTasks | Where-Object { -not $_.paused })
+$pausedCount = @($allTasks | Where-Object { $_.paused -and $_.status -notin @('done', 'dropped') }).Count
 $repo = [string]$cfg.controlRepoPath
+# keep_session のタスクで、印のセッションのプロセスがまだ動いているものは、そのセッションが続ける（新しいセッションを起こして取り合わない）
+$heldByKept = @()
+foreach ($kt in @($tasks | Where-Object { $_.keepSession -and $_.claimedBy -eq $me })) {
+    $km = @(Get-ActiveMarks | Where-Object { [string]$_.project -eq $kt.project -and [string]$_.task -eq $kt.id }) | Select-Object -First 1
+    if ($km -and (Test-SessionLive $km -KeepSession).Live) { $heldByKept += $kt.id }
+}
+$tasks = @($tasks | Where-Object { $_.id -notin $heldByKept })
 $doing = @($tasks | Where-Object { $_.claimedBy -eq $me -and $_.status -eq 'doing' })
 $answered = @()
 foreach ($t in @($tasks | Where-Object { $_.claimedBy -eq $me -and $_.status -in @('waiting', 'review', 'blocked') })) {
@@ -315,11 +325,12 @@ foreach ($t in @($tasks | Where-Object { $_.claimedBy -eq $me -and $_.status -in
 $ready = @($tasks | Where-Object { $_.status -eq 'ready' -and -not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee) })
 $inbox = Get-InboxSummary $cfg
 $urgent = @($ready | Where-Object { $_.priority -eq 'urgent' }).Count + $inbox.Urgent
-$summary = "doing=$($doing.Count) 回答あり=$($answered.Count) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent"
+$summary = "doing=$($doing.Count) 回答あり=$($answered.Count) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent$(if ($pausedCount) { " 一時停止=$pausedCount" })$(if ($heldByKept.Count) { " 保つセッションが担当=$($heldByKept -join ',')" })"
 
 # 即時実行でタスクの指定があれば、そのタスクが着手・再開できるものかを見る（できなければ印を消して見送る）
 $reqTask = ''
 if ($script:request -and $script:request.task) {
+    if (@($allTasks | Where-Object { $_.id -eq [string]$script:request.task -and $_.paused }).Count) { Skip "即時実行の指定のタスク $($script:request.task) は一時停止中（paused）" }
     $rt = @($tasks | Where-Object { $_.id -eq [string]$script:request.task -and $_.status -notin @('done', 'dropped', 'draft') })
     $rt = @($rt | Where-Object { $_.claimedBy -eq $me -or (-not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee)) })
     if ($rt.Count -eq 0) { Skip "即時実行の指定のタスク $($script:request.task) は、自分が着手・再開できるものでない（無い・完了・ほかの担当・assignee が違う）" }
@@ -329,7 +340,7 @@ if ($script:request -and $script:request.task) {
 
 # 同じアカウントで緊急・単独のタスクが着手中（doing）なら、そのタスクの続きと緊急のほかは起こさない（AGENTS.md 7.3）。
 # 自分の担当なら、起こしたセッションが next でそのタスクを再開する。ほかのエージェントの担当なら、手が止まるまで待つ（印は残す）
-$excl = @(Get-ExclusiveTasks $cfg $tasks $me)
+$excl = @(Get-ExclusiveTasks $cfg $allTasks $me)   # 一時停止は Get-ExclusiveTasks が除く。保つセッションが担当中の緊急・単独も数える
 if ($excl.Count) {
     $summary += " 緊急・単独の着手中=" + (($excl | ForEach-Object { "$($_.id)($($_.claimedBy))" }) -join ',')
     $exclMine = @($excl | Where-Object { $_.claimedBy -eq $me })

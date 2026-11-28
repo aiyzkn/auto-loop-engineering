@@ -382,6 +382,25 @@ try {
             $cwd = Get-StartCwd $f.FullName
             if (-not $cwd -or -not (Test-Path -LiteralPath $cwd)) { Write-Log "skip $sid : 作業ディレクトリが無い ($cwd)"; continue }
             if (@($cfg.excludeCwd | Where-Object { $cwd -like $_ }).Count -gt 0) { continue }
+            # 保留の印 (state/hold/<ID>.json。auto-loop の keep_session のタスクを持つセッション) の pid が動いていれば、分岐して再開しない。
+            # 元のセッション (Chrome の拡張機能をつないだものなど) を保ち、別のセッションが同じ作業を進めないため。印は消さない (プロセスが終われば次から再開する)
+            $holdFile = Join-Path $StateDir "hold\$sid.json"
+            if (Test-Path -LiteralPath $holdFile) {
+                $hold = $null
+                try { $hold = [IO.File]::ReadAllText($holdFile) | ConvertFrom-Json } catch { }
+                $hp = if ($hold -and $hold.PSObject.Properties['pid']) { Get-Process -Id ([int]$hold.pid) -ErrorAction SilentlyContinue } else { $null }
+                $alive = $false
+                if ($hp) { try { $alive = -not $hp.HasExited } catch { $alive = $true } }
+                if ($alive -and $hold.PSObject.Properties['processStart'] -and $hold.processStart) {
+                    try { if ([math]::Abs(($hp.StartTime - [datetime]::Parse([string]$hold.processStart, $null, 'RoundtripKind')).TotalSeconds) -gt 2) { $alive = $false } } catch { }
+                }
+                if ($alive) {
+                    Write-Log ("保留 {0} : 保留の印がある (keep_session。タスク {1}、pid {2} が動いている)。分岐して再開しない" -f $sid, $hold.task, $hold.pid)
+                    continue
+                }
+                Write-Log ("保留の印を外す {0} : pid {1} が終わっている" -f $sid, $(if ($hold) { $hold.pid } else { '?' }))
+                if (-not $DryRun) { Remove-Item -LiteralPath $holdFile -Force -ErrorAction SilentlyContinue }
+            }
 
             $resetsAt = $null
             $info = $null

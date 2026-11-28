@@ -85,6 +85,7 @@ auto-resume.ps1（ログオン時など）
 - `claude -p` など対話でないセッション（記録の `entrypoint` が `cli` でない）
 - 止まってから `maxAgeHours`（既定 192 時間）を過ぎたセッション、`excludeCwd` に当たるディレクトリのセッション
 - 処理済みのもの（上限の記録の ID ごとに `state/handled.json` に覚える）
+- 保留の印（`state/hold/<セッション ID>.json`）があり、印の `pid` のプロセスが動いているセッション（元のセッションを保つ。プロセスが終わっていれば印を消して、ふつうに扱う）
 
 再開したセッションがまた上限に当たれば、その記録に新しい上限の記録が付き、次の解除時刻にもう一度処理する。
 
@@ -191,6 +192,7 @@ auto-resume.ps1（ログオン時など）
 - タスク `ClaudeAutoResumeGlobal-Wake` の次の実行時刻（上限の解除待ちかの判断）
 - 解除時刻の 3 分後（`marginMinutes` の既定）・ログオン / 復帰の 1 分後に再開する、という時刻（`auto-loop` の自動起動は、その後に動く）
 - `state/running/<ID>.json` の `sessionId`・`parentSessionId`・`pid`（`resume-session.ps1` のシェル）・`startedAt`（読む）。`auto-loop` は、再開したセッションが判断待ち・完了になったら、`pid` のシェルの子の `claude` を終わらせる。`resume-session.ps1` は、`claude` が終わると印を消して終わり、ウィンドウが閉じる（この順を変えるときも、`auto-loop` の側を直す）
+- `state/hold/<ID>.json`（`auto-loop` の `claim.ps1` が、`keep_session` のタスクを担当したセッションについて書く。`sessionId`・`pid`・`processStart`・`task`）。このスキルは、`pid` が動いている間、そのセッションを分岐して再開しない
 
 詳しくはキットの `docs/design.md`「1.1 2 つのスキルの関係」。
 
