@@ -16,7 +16,7 @@
    pwsh -NoProfile -File <scripts>/status.ps1 -Json
    ```
 
-   見るもの: `tasks`（状態ごとに、優先度の高い順 → `order` → 古い順に並んでいる）、`inbox` / `inboxUrgent`（受付の未整理と、そのうち `優先: 緊急`）、`idle`（手が空いた時に実行するタスクの定義。`due` が実施できるもの）、`active`（この PC で進行中の印。`otherSessionLive` が `true` のものは、同じ PC の別のセッションが手を動かしている。再開・着手の候補から外す）、`exclusive`（同じ Claude アカウントで着手中の緊急・単独のタスク。下の「同時に動かすセッション」）
+   見るもの: `tasks`（状態ごとに、優先度の高い順 → `order` → 古い順に並んでいる）、`inbox` / `inboxUrgent`（受付の未整理と、そのうち `優先: 緊急`）、`idle`（手が空いた時に実行するタスクの定義。`due` が実施できるもの）、`active`（この PC で進行中の印。`otherSessionLive` が `true` のものは、同じ PC の別のセッションが手を動かしている。再開・着手の候補から外す）、`exclusive`（同じ Claude アカウントで着手中の緊急・単独のタスク。下の「同時に動かすセッション」）、`paused`（一時停止。`true` のタスクは候補から外す）、`keepSession`（セッションを保つ。印のセッションのプロセスが動いていれば、そのセッションが続けるので候補から外す）
 2. **受付に未整理の件があれば、先に起票する**（[intake.md](intake.md) の A）。`優先: 緊急` は `-Priority urgent`、`優先: 単独` は `-Priority solo`
 3. **マージ待ちを片付ける。** 自分が担当の `review` は、PR / MR の実物の状態を確かめる（`gh pr view <n> --json state` など。軽い）。すべてマージ済みなら [finish](finish.md) で `done` にする。閉じられていたら、タスクファイルの回答を読んで判断する（分からなければ質問を書いて `waiting`）
 4. **優先度を判定しなおす。** 近傍のタスク（自分が担当中の `doing` / `waiting` / `review` / `blocked`、自分に合う `ready`）を見比べる。強い順に: `priority`（`urgent` > `solo` > `high` > `normal` > `low`）→ 回答・承認が届いた `waiting`（ダッシュボードで答えると `doing` に戻っている）、マージされた `review`、原因が取り除かれた `blocked` → 期限・ほかのタスクの前提 → `order`（利用者が並べた順。空は後ろ）→ 古い順。**`urgent`・`solo` に上げてよいのは利用者だけ**。`order` は利用者のもので、エージェントは書き換えない

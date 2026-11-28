@@ -8,7 +8,8 @@
   同じ PC・同じエージェント ID でも、進行中の印（state/active）に書いたセッションが生きて手を動かしている間は、別のセッションからは通さない（終了コード 2）。
   印のセッションが終わっている・上限の解除待ち・入力待ちなら、印をいまのセッションに書き換えて続ける。セッションは Claude Code の環境変数（CLAUDE_CODE_SESSION_ID・CLAUDE_PID）で見分ける
   指令リポジトリの git の操作は、PC の中で排他にする（同じ clone を 2 つのセッションが同時に触らない）
-  終了コード: 0 = 成功 / 1 = 実行できなかった（通信・競合・未コミットの変更）/ 2 = 担当できない（他のエージェント・同じ PC の別のセッションが担当中など）
+  一時停止（フロントマターの paused）のタスクは、claim・takeover できない（終了コード 2）。heartbeat・release はできる（区切りの記録と解放のため）
+  終了コード: 0 = 成功 / 1 = 実行できなかった（通信・競合・未コミットの変更）/ 2 = 担当できない（他のエージェント・同じ PC の別のセッションが担当中・一時停止中など）
 .EXAMPLE
   pwsh -NoProfile -File claim.ps1 claim 20261115-ui-unify
   pwsh -NoProfile -File claim.ps1 heartbeat 20261115-ui-unify -Note 'A〜B を実装。次は C'
@@ -80,10 +81,12 @@ function Assert-SessionOwner {
     if (-not $session) { return }
     $mark = Read-ActiveMark
     if (-not $mark -or -not $mark.PSObject.Properties['sessionId'] -or -not $mark.sessionId -or [string]$mark.sessionId -eq $session.SessionId) { return }
-    $live = Test-SessionLive $mark
+    $keepTask = Test-FrontMatterFlag ([string](Get-FrontMatter (Read-LoopText $file.FullName))['keep_session'])
+    $live = Test-SessionLive $mark -KeepSession:$keepTask
     $sid8 = ([string]$mark.sessionId).Substring(0, [math]::Min(8, ([string]$mark.sessionId).Length))
     if ($live.Live) {
-        Stop-With 2 "NG $Task は同じ PC の別のセッション（$sid8、pid $($mark.pid)、状態 $($live.Reason)）が担当中。このセッションでは進めない（そのセッションが終わる・入力待ちになるまで待つ）"
+        $until = if ($keepTask) { 'keep_session のタスクなので、そのセッションのプロセスが終わるまで待つ' } else { 'そのセッションが終わる・入力待ちになるまで待つ' }
+        Stop-With 2 "NG $Task は同じ PC の別のセッション（$sid8、pid $($mark.pid)、状態 $($live.Reason)）が担当中。このセッションでは進めない（$until）"
     }
     Write-LoopLog 'claim' "$Action ${Task}: 印のセッション $sid8 は手放している（$($live.Reason)）。いまのセッションに書き換える"
 }
@@ -123,6 +126,7 @@ if ($Action -in @('claim', 'takeover')) {
         $st = [string]$fm['status']; $owner = [string]$fm['claimed_by']
         if ($st -in @('done', 'dropped')) { Stop-With 2 "NG $Task は $st" }
         if ($st -eq 'draft') { Stop-With 2 "NG $Task は draft（人が書きかけ）。status を ready にしてもらう" }
+        if (Test-FrontMatterFlag ([string]$fm['paused'])) { Stop-With 2 "NG $Task は一時停止中（paused: $($fm['paused'])）。利用者が paused を外すまで着手・再開しない" }
         if (-not (Test-Assignee ([string]$fm['assignee']))) { Stop-With 2 "NG $Task の assignee は $($fm['assignee'])（自分は $me）" }
         if ($owner -and $owner -ne $me -and $Action -ne 'takeover') {
             $age = Get-AgeHours ([string]$fm['heartbeat_at'])
@@ -161,6 +165,7 @@ if ($Action -in @('claim', 'takeover')) {
         }
         if ($pushed) {
             Write-ActiveMark $now
+            if ($session -and (Test-FrontMatterFlag ([string](Get-FrontMatter $text)['keep_session']))) { $null = Set-SessionHold $session $taskProject $Task }
             $where = if ($remote) { 'push 済み' } else { 'リモート無し（ローカルだけ）' }
             Stop-With 0 "OK $Task を $me が担当（$where）: $($file.FullName)"
         }
@@ -203,7 +208,10 @@ if ($Action -eq 'heartbeat') {
     $what = if ($Status) { "（$Status$(if ($Wait) { "・$Wait" })）" } else { '' }
     if ($Note -or $Status) { $text = Add-TaskLogLine $text $me ("checkpoint" + $what + $(if ($Note) { ": $Note" })) }
     Write-LoopText $file.FullName $text
-    if ($session) { Write-ActiveMark '' -KeepCwd }
+    if ($session) {
+        Write-ActiveMark '' -KeepCwd
+        if (Test-FrontMatterFlag ([string](Get-FrontMatter $text)['keep_session'])) { $null = Set-SessionHold $session $taskProject $Task } else { Remove-SessionHold $session.SessionId }
+    }
     $s = Sync-ControlRepo $cfg "[$me] checkpoint $Task$(if ($Note) { ": $Note" })"
     if (-not $s.Ok) { Stop-With 1 "NG 状態は手元に書いたが送れていない（$($s.Reason)）: $($s.Detail)" }
     Stop-With 0 "OK $Task の状態を記録（$($s.Reason)）"
@@ -229,6 +237,7 @@ if ($Action -eq 'release') {
     }
     $s = Sync-ControlRepo $cfg "[$me] release $Task ($to)$(if ($Note) { ": $Note" })"
     Remove-ActiveMark
+    if ($session) { Remove-SessionHold $session.SessionId }
     if (-not $s.Ok) { Stop-With 1 "NG 解放を手元に書いたが送れていない（$($s.Reason)）: $($s.Detail)" }
     Stop-With 0 "OK $Task を解放（$to、$($s.Reason)）"
 }

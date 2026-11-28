@@ -10,6 +10,8 @@ assignee: {{assignee}}
 claimed_by:
 claimed_at:
 heartbeat_at:
+paused:
+keep_session:
 source: {{source}}
 created: {{now}}
 updated: {{now}}
