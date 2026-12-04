@@ -14,6 +14,7 @@
        利用者の入力待ち / 上限の解除待ち / kick.busyMinutes 分より長く書かれていない）は数えない（Get-BusySessions）
     6. 前に起こしてから kick.minIntervalHours 時間が過ぎている（週の解除時刻の起動 -Trigger weekly では見ない）
     7. やることがある: 自分が担当の doing（ダッシュボードで回答がそろうと waiting から doing に戻る）/ 回答の届いた waiting・review・blocked / 自分に合う ready / 受付の未整理（work）。
+       review は、最後に書いたのが自分でも、成果物の PR / MR がすべてマージ済み・閉じていれば数える（gh pr view / glab mr view。GitHub の画面でマージしたとき。Test-ReviewSettled）。
        同じアカウントのほかのエージェントが緊急・単独のタスクを doing なら、緊急の ready が無い限り起こさない（AGENTS.md 7.3。Get-ExclusiveTasks）。
        どれも無ければ、手が空いたときの作業（idle。kick.idle が true で、前の idle から kick.idleMinIntervalHours 時間が過ぎているとき）
   起こしたセッションは /auto-loop next を実行する（指令リポジトリの AGENTS.md「7. 着手の順」）。
@@ -317,15 +318,22 @@ foreach ($kt in @($tasks | Where-Object { $_.keepSession -and $_.claimedBy -eq $
 $tasks = @($tasks | Where-Object { $_.id -notin $heldByKept })
 $doing = @($tasks | Where-Object { $_.claimedBy -eq $me -and $_.status -eq 'doing' })
 $answered = @()
+$mergedIds = @()
 foreach ($t in @($tasks | Where-Object { $_.claimedBy -eq $me -and $_.status -in @('waiting', 'review', 'blocked') })) {
     # 最後にこのファイルを書いたのが自分でなければ、利用者（か別の書き手）が回答・決定を書いた見込み
     $subject = (Invoke-Git $repo @('log', '-1', '--format=%s', '--', (Get-RelPath $repo $t.path))).Text.Trim()
-    if ($subject -and -not $subject.StartsWith("[$me]")) { $answered += $t }
+    if ($subject -and -not $subject.StartsWith("[$me]")) { $answered += $t; continue }
+    # マージ待ち（review）は、成果物の PR / MR がすべてマージ済み・閉じていれば、エージェントの番（GitHub の画面でマージしたときなど。
+    # 指令リポジトリには何も書かれないので、PR の実物を見る）。起こしたセッションが next の手順 3 で確かめて解放する
+    if ($t.status -eq 'review') {
+        $rs = Test-ReviewSettled $t.path
+        if ($rs.Settled) { $answered += $t; $mergedIds += $t.id }
+    }
 }
 $ready = @($tasks | Where-Object { $_.status -eq 'ready' -and -not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee) })
 $inbox = Get-InboxSummary $cfg
 $urgent = @($ready | Where-Object { $_.priority -eq 'urgent' }).Count + $inbox.Urgent
-$summary = "doing=$($doing.Count) 回答あり=$($answered.Count) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent$(if ($pausedCount) { " 一時停止=$pausedCount" })$(if ($heldByKept.Count) { " 保つセッションが担当=$($heldByKept -join ',')" })"
+$summary = "doing=$($doing.Count) 回答あり=$($answered.Count)$(if ($mergedIds.Count) { "（うちマージ済み=$($mergedIds -join ',')）" }) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent$(if ($pausedCount) { " 一時停止=$pausedCount" })$(if ($heldByKept.Count) { " 保つセッションが担当=$($heldByKept -join ',')" })"
 
 # 即時実行でタスクの指定があれば、そのタスクが着手・再開できるものかを見る（できなければ印を消して見送る）
 $reqTask = ''

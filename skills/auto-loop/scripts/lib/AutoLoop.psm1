@@ -1018,6 +1018,54 @@ function Get-OrderKey {
     return [double]::MaxValue
 }
 
+# タスクファイルの「## 成果物」の節にある PR / MR の URL（GitHub の pull・GitLab の merge_requests）を返す。重複は除く
+function Get-TaskPrUrls {
+    param([string]$Text)
+    $m = [regex]::Match($Text, '(?ms)^## 成果物[ \t]*\r?\n(.*?)(?=^## |\z)')
+    if (-not $m.Success) { return @() }
+    $urls = foreach ($u in [regex]::Matches($m.Groups[1].Value, 'https://[A-Za-z0-9.\-]+/[^\s)\]>`"]+?/(?:pull|-/merge_requests)/\d+')) { $u.Value }
+    return @($urls | Select-Object -Unique)
+}
+
+# PR / MR の状態を MERGED / CLOSED / OPEN で返す。読めなければ ''（認証切れ・道具が無い・ネットワーク）。
+# 試験では環境変数 AUTO_LOOP_PR_STATES（URL → 状態の JSON のファイル）から読む（ネットワークに触れない）
+function Get-PrState {
+    param([string]$Url)
+    $fake = $env:AUTO_LOOP_PR_STATES
+    if ($fake) {
+        try { $map = [IO.File]::ReadAllText($fake, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json -AsHashtable } catch { return '' }
+        if ($map.ContainsKey($Url)) { return ([string]$map[$Url]).ToUpperInvariant() } else { return '' }
+    }
+    $ErrorActionPreference = 'Continue'
+    try {
+        if ($Url -match '/pull/\d+$') {
+            if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { return '' }
+            $s = (& gh pr view $Url --json state -q .state 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { return '' }
+            return $s.ToUpperInvariant()
+        }
+        if ($Url -match '/-/merge_requests/\d+$') {
+            if (-not (Get-Command glab -ErrorAction SilentlyContinue)) { return '' }
+            $j = (& glab mr view $Url -F json 2>$null | Out-String)
+            if ($LASTEXITCODE -ne 0 -or -not $j.Trim()) { return '' }
+            $st = [string]($j | ConvertFrom-Json).state
+            switch ($st) { 'merged' { return 'MERGED' } 'closed' { return 'CLOSED' } 'opened' { return 'OPEN' } default { return '' } }
+        }
+    }
+    catch { return '' }
+    return ''
+}
+
+# マージ待ち（review）のタスクの PR / MR が、すべてマージ済み・閉じたか。1 本も無い・1 本でも開いている・読めないものがあれば $false
+function Test-ReviewSettled {
+    param([string]$Path)
+    $urls = @(Get-TaskPrUrls (Read-LoopText $Path))
+    if ($urls.Count -eq 0) { return [pscustomobject]@{ Settled = $false; Urls = @(); States = @() } }
+    $states = @(foreach ($u in $urls) { Get-PrState $u })
+    $ok = -not (@($states | Where-Object { $_ -notin @('MERGED', 'CLOSED') }).Count)
+    return [pscustomobject]@{ Settled = $ok; Urls = $urls; States = $states }
+}
+
 # assignee が自分に合うか（any・自分の ID・自分の道具の名前）
 function Test-LoopAssignee {
     param([string]$Me, [string]$Assignee)

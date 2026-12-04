@@ -389,6 +389,24 @@ try {
     [IO.File]::WriteAllText((Join-Path $arFake 'config.json'), (@{ resumePrompt = "続けてください。 $oldAdd"; rebootResumePrompt = '続けてください。' } | ConvertTo-Json), $utf8)
     $k1 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
     Check '担当中・ready があれば work を起こす判断' ($k1.Text -match 'KICK work' -and $k1.Text -match 'doing=1' -and $k1.Text -match '緊急=1') $k1.Text
+    # マージ待ち（review）: 最後に書いたのが自分でも、成果物の PR がすべてマージ済み・閉じていれば数える（PR の状態は AUTO_LOOP_PR_STATES から読む）
+    $rvFile = Join-Path $a 'projects/demo/tasks/20990101-review-pr.md'
+    $prA = 'https://github.com/o/r/pull/1'; $prB = 'https://gitlab.com/g/r/-/merge_requests/2'
+    [IO.File]::WriteAllText($rvFile, "---`nstatus: review`nstage: implement`npriority: normal`nassignee: any`nclaimed_by: pc-a-claude`n---`n`n# 試験`n`n## 依頼（原文）`n`nhttps://github.com/o/r/pull/9 を参考に`n`n## 成果物`n`n- $prA`n- $prB（MR）`n`n## ログ`n", $utf8)
+    Import-Module (Join-Path $scripts 'lib/AutoLoop.psm1') -Force
+    $prUrls = @(Get-TaskPrUrls ([IO.File]::ReadAllText($rvFile, $utf8)))
+    Check '成果物の節の PR / MR の URL だけを拾う' ($prUrls.Count -eq 2 -and $prUrls[0] -eq $prA -and $prUrls[1] -eq $prB) ($prUrls -join ' ')
+    $prStates = Join-Path $root 'pr-states.json'; $env:AUTO_LOOP_PR_STATES = $prStates
+    [IO.File]::WriteAllText($prStates, (@{ $prA = 'MERGED'; $prB = 'OPEN' } | ConvertTo-Json), $utf8)
+    $kr1 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+    [IO.File]::WriteAllText($prStates, (@{ $prA = 'MERGED'; $prB = 'closed' } | ConvertTo-Json), $utf8)
+    $kr2 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+    [IO.File]::WriteAllText($prStates, (@{ $prA = 'MERGED' } | ConvertTo-Json), $utf8)
+    $kr3 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+    Check 'review: 開いている PR があれば数えない' ($kr1.Text -match 'KICK work' -and $kr1.Text -notmatch 'マージ済み=') $kr1.Text
+    Check 'review: PR / MR がすべてマージ済み・閉じていれば数える' ($kr2.Text -match 'うちマージ済み=20990101-review-pr') $kr2.Text
+    Check 'review: 状態を読めない PR があれば数えない' ($kr3.Text -notmatch 'マージ済み=') $kr3.Text
+    Remove-Item $rvFile -Force; $env:AUTO_LOOP_PR_STATES = $null
     # 同じアカウントのほかのエージェントが単独を doing の間は起こさない（緊急の ready があれば起こす）。自分の単独なら起こす
     $hotFile = Join-Path $a "projects/demo/tasks/$hotId.md"; $hotOrig = [IO.File]::ReadAllText($hotFile, $utf8)
     [IO.File]::WriteAllText($rosterFile, "# 名簿`n`n" + ($rosterRows -f '`acct1`'), $utf8)
