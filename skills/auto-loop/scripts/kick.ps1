@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 <#
 .SYNOPSIS
   起動時（ログオン時）・スリープ解除時に、やることがあれば新しいウィンドウで Claude Code のセッションを起こす。
