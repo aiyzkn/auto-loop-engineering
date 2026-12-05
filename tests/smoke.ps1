@@ -378,6 +378,53 @@ try {
     [IO.File]::WriteAllText($pzFile, ($pzOrig -replace '(?m)^status:.*$', 'status: dropped'), $utf8)
     Run 'a' 'sync.ps1' @('-Message', 'paused done') | Out-Null
 
+    Write-Output '9c. 依存（depends）とアーカイブ（archived）'
+    $dA = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', '依存の先行', '-Slug', 'dep-pre')
+    $dAId = (($dA.Text -split "`n")[0] -replace '^OK ', '').Trim()
+    $dB = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', '依存の後続', '-Slug', 'dep-post')
+    $dBId = (($dB.Text -split "`n")[0] -replace '^OK ', '').Trim()
+    $dC = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', '依存で完了', '-Slug', 'dep-umbrella')
+    $dCId = (($dC.Text -split "`n")[0] -replace '^OK ', '').Trim()
+    $dBFile = Join-Path $a "projects/demo/tasks/$dBId.md"; $dCFile = Join-Path $a "projects/demo/tasks/$dCId.md"; $dAFile = Join-Path $a "projects/demo/tasks/$dAId.md"
+    Check 'ひな形に depends の行がある' ([IO.File]::ReadAllText($dBFile, $utf8) -match '(?m)^depends:\s*$')
+    [IO.File]::WriteAllText($dBFile, ([IO.File]::ReadAllText($dBFile, $utf8) -replace '(?m)^depends:.*$', "depends: 先行 全て 完了 → 開始: $dAId"), $utf8)
+    [IO.File]::WriteAllText($dCFile, ([IO.File]::ReadAllText($dCFile, $utf8) -replace '(?m)^depends:.*$', "depends: pred any start -> done: $dAId, 20990101-missing"), $utf8)
+    Run 'a' 'sync.ps1' @('-Message', 'deps') | Out-Null
+    $pd = ConvertFrom-DependsText "先行 全て 完了 → 開始: x-1, x-2 ; 後続 1 つでも 着手 -> 完了: y-1 ; へんな規則"
+    Check '依存の書式: 日本語・英語・区切りを読み、読めない規則は Errors に入れる' (@($pd.Rules).Count -eq 2 -and $pd.Rules[0].Mode -eq 'all' -and $pd.Rules[0].Do -eq 'start' -and @($pd.Rules[0].Ids).Count -eq 2 -and $pd.Rules[1].Rel -eq 'succ' -and $pd.Rules[1].Mode -eq 'any' -and $pd.Rules[1].Do -eq 'done' -and @($pd.Errors).Count -eq 1) ($pd | ConvertTo-Json -Depth 4 -Compress)
+    $dc1 = Run 'a' 'claim.ps1' @('claim', $dBId)
+    $ds1 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
+    $dsB = @($ds1.tasks | Where-Object { $_.id -eq $dBId })[0]
+    Check '依存待ち: claim できない（終了コード 2）・一覧に dependsBlocked と理由が出る' ($dc1.Code -eq 2 -and $dc1.Text -match '依存待ち' -and $dsB.dependsBlocked -and $dsB.flag -match 'deps' -and $dsB.dependsNote -match $dAId) "$($dc1.Code) $($dc1.Text) / $($dsB | ConvertTo-Json -Compress)"
+    # 先行（A）に着手すると、「1つでも 着手 → 完了」の C は見回りで完了になる（見つからない ID があっても 1つでもなら満たす）
+    Run 'a' 'claim.ps1' @('claim', $dAId) | Out-Null
+    $env:AUTO_LOOP_HOME = Join-Path $root 'home-a'
+    $cfgD = Get-LoopConfig
+    $au1 = @(Invoke-TaskAutomation $cfgD -ArchiveAfterDays 7)
+    Check '依存の完了: 条件を満たしたタスクを done にして archive/ に移し、ログに理由を書く' ($au1 -match $dCId -and -not (Test-Path $dCFile) -and ([IO.File]::ReadAllText((Join-Path $a "projects/demo/archive/$dCId.md"), $utf8) -match '(?m)^status: done' ) -and ([IO.File]::ReadAllText((Join-Path $a "projects/demo/archive/$dCId.md"), $utf8) -match '依存の条件を満たしたので完了') -and (Gx $a @('log', '-1', '--format=%s')).Text -match "auto: done $dCId") ($au1 -join "`n")
+    # 先行（A）を完了すると、B に着手できる
+    Run 'a' 'claim.ps1' @('release', $dAId, '-Status', 'done') | Out-Null
+    $dc2 = Run 'a' 'claim.ps1' @('claim', $dBId)
+    Check '依存を満たせば claim できる' ($dc2.Code -eq 0) $dc2.Text
+    Run 'a' 'claim.ps1' @('release', $dBId, '-Status', 'dropped') | Out-Null
+    # 循環の警告
+    $cy = @(Find-DependencyCycles @([pscustomobject]@{ id = 'c-1'; depends = '先行 全て 完了 → 開始: c-2' }, [pscustomobject]@{ id = 'c-2'; depends = '先行 全て 完了 → 開始: c-1' }, [pscustomobject]@{ id = 'c-3'; depends = '先行 全て 完了 → 開始: c-1' }))
+    Check '依存の循環を見つける' ($cy.Count -eq 1 -and $cy[0] -match 'c-1' -and $cy[0] -match 'c-2' -and $cy[0] -notmatch 'c-3') ($cy -join ' / ')
+    # アーカイブ: 完了から 7 日経った done を archived にする（6 日なら しない）
+    $dAArch = Join-Path $a "projects/demo/archive/$dAId.md"
+    $old8 = [datetimeoffset]::Now.AddDays(-8).ToString('yyyy-MM-ddTHH:mm:sszzz')
+    [IO.File]::WriteAllText($dAArch, ([IO.File]::ReadAllText($dAArch, $utf8) -replace '(?m)^updated:.*$', "updated: $old8"), $utf8)
+    Run 'a' 'sync.ps1' @('-Message', 'age') | Out-Null
+    $au0 = @(Invoke-TaskAutomation $cfgD -ArchiveAfterDays 10 -NoWrite)
+    $au2 = @(Invoke-TaskAutomation $cfgD -ArchiveAfterDays 7)
+    $dAArchived = Join-Path $a "projects/demo/archived/$dAId.md"
+    $arch = if (Test-Path $dAArchived) { [IO.File]::ReadAllText($dAArchived, $utf8) } else { '' }
+    Check 'アーカイブ: 日数に満たなければしない・満たせば archived にして archived/ に移し、ログを足し push する' (-not ($au0 -match $dAId) -and ($au2 -match $dAId) -and -not (Test-Path $dAArch) -and $arch -match '(?m)^status: archived' -and $arch -match 'アーカイブ（archived）' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($au0 -join ' / ') // $($au2 -join ' / ')"
+    $ds2 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
+    $ds3 = (Run 'a' 'status.ps1' @('-Json', '-NoPull', '-All')).Text | ConvertFrom-Json
+    $ca = Run 'a' 'claim.ps1' @('claim', $dAId)
+    Check 'archived は一覧の既定に出ず（-All で出る）、claim できない' (-not @($ds2.tasks | Where-Object { $_.id -eq $dAId }).Count -and @($ds3.tasks | Where-Object { $_.id -eq $dAId -and $_.status -eq 'archived' }).Count -eq 1 -and $ca.Code -eq 2) "$($ca.Code) $($ca.Text)"
+
     Write-Output '10. 自動起動の判断（起こさない）'
     $arFake = Join-Path $root 'auto-resume-global'; $projFake = Join-Path $root 'claude-projects'
     New-Item -ItemType Directory -Force $projFake | Out-Null

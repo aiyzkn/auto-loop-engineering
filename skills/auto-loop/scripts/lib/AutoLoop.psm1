@@ -215,7 +215,7 @@ function Find-TaskFile {
     $dirs = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { -not $Project -or $_.Name -eq $Project })
     $hits = @()
     foreach ($d in $dirs) {
-        foreach ($sub in @('tasks', 'archive')) {
+        foreach ($sub in @('tasks', 'archive', 'archived')) {
             $p = Join-Path $d.FullName "$sub/$Task.md"
             if (Test-Path -LiteralPath $p) { $hits += (Get-Item -LiteralPath $p) }
         }
@@ -242,7 +242,7 @@ function Get-LoopTasks {
     $root = Join-Path $Config.controlRepoPath 'projects'
     $list = @()
     foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { -not $Project -or $_.Name -eq $Project })) {
-        $subs = @('tasks'); if ($IncludeArchive) { $subs += 'archive' }
+        $subs = @('tasks'); if ($IncludeArchive) { $subs += @('archive', 'archived') }   # archived/ = アーカイブ（完了から日が経ったもの）
         foreach ($sub in $subs) {
             $dir = Join-Path $d.FullName $sub
             if (-not (Test-Path -LiteralPath $dir)) { continue }
@@ -252,7 +252,7 @@ function Get-LoopTasks {
                 $list += [pscustomobject]@{
                     project   = $d.Name
                     id        = $f.BaseName
-                    status    = $(if ($sub -eq 'archive' -and -not (& $get 'status')) { 'done' } elseif (& $get 'status') { & $get 'status' } else { '?' })
+                    status    = $(if ($sub -eq 'archived' -and -not (& $get 'status')) { 'archived' } elseif ($sub -eq 'archive' -and -not (& $get 'status')) { 'done' } elseif (& $get 'status') { & $get 'status' } else { '?' })
                     stage     = & $get 'stage'
                     priority  = & $get 'priority'
                     order     = & $get 'order'
@@ -262,16 +262,171 @@ function Get-LoopTasks {
                     heartbeat = & $get 'heartbeat_at'
                     updated   = & $get 'updated'
                     title     = & $get 'title'
+                    depends   = & $get 'depends'     # 依存（ConvertFrom-DependsText）
+                    claimedAt = & $get 'claimed_at'
                     # 一時停止（利用者が付ける。着手・再開・自動起動の対象にしない）と、セッションを終わらせない印（見張りが閉じない）
                     paused      = Test-FrontMatterFlag (& $get 'paused')
                     keepSession = Test-FrontMatterFlag (& $get 'keep_session')
-                    archived  = ($sub -eq 'archive')
+                    archived  = ($sub -in @('archive', 'archived'))   # 保管済み（tasks/ の外）
                     path      = $f.FullName
                 }
             }
         }
     }
     return $list
+}
+
+# ---- 依存（depends）とアーカイブ（archived）。20261205-loop-control-archive-dependence ----
+# 先頭の 1 行: depends: <先行|後続> <全て|1つでも> <着手|完了> → <開始|完了>: <ID>, <ID> ; <次の規則>
+# 英語の形（pred|succ all|any start|done -> start|done）も読む。読めない規則は Errors に入れる
+function ConvertFrom-DependsText {
+    param([string]$Text)
+    $rules = [System.Collections.Generic.List[object]]::new(); $errors = [System.Collections.Generic.List[string]]::new()
+    $map = @{
+        '先行' = 'pred'; 'pred' = 'pred'; '後続' = 'succ'; 'succ' = 'succ'
+        '全て' = 'all'; 'すべて' = 'all'; 'all' = 'all'; '1つでも' = 'any'; 'ひとつでも' = 'any'; 'any' = 'any'
+        '着手' = 'start'; '開始' = 'start'; 'start' = 'start'; '完了' = 'done'; 'done' = 'done'
+    }
+    foreach ($part in @(([string]$Text) -split '\s*;\s*' | Where-Object { $_.Trim() })) {
+        $p = $part.Trim() -replace '1 つでも', '1つでも'
+        if ($p -notmatch '^(?<rel>\S+)\s+(?<mode>\S+)\s+(?<on>\S+)\s*(?:→|->)\s*(?<do>[^:：\s]+)\s*[:：]\s*(?<ids>.+)$') { $errors.Add("読めない規則: $p"); continue }
+        $rel = $map[$Matches.rel]; $mode = $map[$Matches.mode]; $on = $map[$Matches.on]; $do = $map[$Matches.do]
+        $ids = @($Matches.ids -split '[,、\s]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($rel -notin @('pred', 'succ') -or $mode -notin @('all', 'any') -or $on -notin @('start', 'done') -or $do -notin @('start', 'done') -or -not $ids) { $errors.Add("読めない規則: $p"); continue }
+        $rules.Add([pscustomobject]@{ Rel = $rel; Mode = $mode; On = $on; Do = $do; Ids = $ids })
+    }
+    return [pscustomobject]@{ Rules = @($rules); Errors = @($errors) }
+}
+
+# 規則を 1 行の日本語に戻す（ダッシュボード・ログと同じ書き方）
+function ConvertTo-DependsText {
+    param($Rules)
+    $j = @{ pred = '先行'; succ = '後続'; all = '全て'; any = '1つでも'; start = '着手'; done = '完了' }
+    $d = @{ start = '開始'; done = '完了' }
+    return (@($Rules | ForEach-Object { "$($j[$_.Rel]) $($j[$_.Mode]) $($j[$_.On]) → $($d[$_.Do]): $(@($_.Ids) -join ', ')" }) -join ' ; ')
+}
+
+# タスクが出来事（start = 着手した / done = 完了した）に達したか
+function Test-TaskReached {
+    param($Task, [string]$On)
+    if (-not $Task) { return $false }
+    if ($On -eq 'done') { return ($Task.status -in @('done', 'archived')) }
+    return ($Task.status -in @('doing', 'waiting', 'review', 'blocked', 'done', 'archived') -or [bool]$Task.claimedAt)
+}
+
+# タスクの依存の状態。$All は Get-LoopTasks -IncludeArchive の全件
+#   StartBlocked: 「開始」の規則を満たしていない（着手できない）/ DoneReady: 「完了」の規則をすべて満たした / Notes: 理由 / Warnings: 取りやめ・見つからない ID・読めない規則
+function Get-DependencyState {
+    param($Task, $All)
+    $res = [pscustomobject]@{ HasRules = $false; StartBlocked = $false; DoneReady = $false; Notes = @(); Warnings = @() }
+    if (-not $Task -or -not $Task.depends) { return $res }
+    $parsed = ConvertFrom-DependsText $Task.depends
+    $res.Warnings += $parsed.Errors
+    if (-not $parsed.Rules.Count) { return $res }
+    $res.HasRules = $true
+    $byId = @{}; foreach ($t in @($All)) { $byId[$t.id] = $t }
+    $doneCount = 0; $doneOk = $true
+    foreach ($r in $parsed.Rules) {
+        $hits = 0; $missing = @()
+        foreach ($tid in $r.Ids) {
+            $o = $byId[$tid]
+            if (-not $o) { $res.Warnings += "依存のタスク $tid が見つからない"; $missing += $tid; continue }
+            if ($o.status -eq 'dropped') { $res.Warnings += "依存のタスク $tid は取りやめ（dropped）" }
+            if (Test-TaskReached $o $r.On) { $hits++ } else { $missing += $tid }
+        }
+        $ok = if ($r.Mode -eq 'all') { $hits -eq @($r.Ids).Count } else { $hits -ge 1 }
+        if ($r.Do -eq 'start' -and -not $ok) { $res.StartBlocked = $true; $res.Notes += "依存待ち（$(ConvertTo-DependsText @($r))。未: $($missing -join ', ')）" }
+        if ($r.Do -eq 'done') { $doneCount++; if (-not $ok) { $doneOk = $false } }
+    }
+    $res.DoneReady = ($doneCount -gt 0 -and $doneOk)
+    return $res
+}
+
+# 「開始」の依存の循環（A が B を待ち、B が A を待つ）。見つけた輪を 'A → B → A' の形で返す
+function Find-DependencyCycles {
+    param($All)
+    $edges = @{}
+    foreach ($t in @($All)) {
+        if (-not $t.depends) { continue }
+        $edges[$t.id] = @((ConvertFrom-DependsText $t.depends).Rules | Where-Object { $_.Do -eq 'start' } | ForEach-Object { $_.Ids })
+    }
+    $cycles = [System.Collections.Generic.List[string]]::new()
+    $state = @{}
+    $stack = [System.Collections.Generic.List[string]]::new()
+    $visit = {
+        param([string]$n)
+        $state[$n] = 1; $stack.Add($n)
+        foreach ($m in @($edges[$n])) {
+            if (-not $m) { continue }
+            if ($state[$m] -eq 1) { $i = $stack.IndexOf($m); $cycles.Add(((@($stack)[$i..($stack.Count - 1)]) + $m) -join ' → ') }
+            elseif (-not $state[$m]) { & $visit $m }
+        }
+        $stack.RemoveAt($stack.Count - 1); $state[$n] = 2
+    }
+    foreach ($n in @($edges.Keys)) { if (-not $state[$n]) { & $visit $n } }
+    return @($cycles)
+}
+
+# 見回り（kick-poll.ps1）の自動処理。Claude を使わない
+#   1. archive/ の done で、updated から ArchiveAfterDays 日経ったものを archived にして archived/ に移す
+#      （ダッシュボードは完了をファイルの数で数えるので、フォルダで分ける。古いダッシュボードでも母数から外れる）
+#   2. 依存の「完了」の規則を満たしたタスク（tasks/ の、doing でないもの）を done にして archive/ に移す（doing は次の見回りで見直す）
+# まとめて 1 コミットにし、作業ツリーにほかの変更が無ければ push する。戻り値: 行った（-NoWrite なら行うはずの）処理の説明の配列
+function Invoke-TaskAutomation {
+    param($Config, [double]$ArchiveAfterDays = 7, [switch]$NoWrite, [datetimeoffset]$Now = [datetimeoffset]::Now)
+    $repo = [string]$Config.controlRepoPath
+    $me = [string]$Config.agentId
+    $all = @(Get-LoopTasks $Config -IncludeArchive)
+    $plan = [System.Collections.Generic.List[object]]::new()
+    if ($ArchiveAfterDays -gt 0) {
+        foreach ($t in @($all | Where-Object { $_.archived -and $_.status -eq 'done' -and (Split-Path -Leaf (Split-Path -Parent $_.path)) -eq 'archive' })) {
+            $u = $null; try { $u = [datetimeoffset]::Parse([string]$t.updated, [Globalization.CultureInfo]::InvariantCulture) } catch { }
+            if ($u -and ($Now - $u).TotalDays -ge $ArchiveAfterDays) { $plan.Add([pscustomobject]@{ Kind = 'archive'; Task = $t; Note = "完了から $([math]::Floor(($Now - $u).TotalDays)) 日経ったのでアーカイブ（archived）" }) }
+        }
+    }
+    foreach ($t in @($all | Where-Object { -not $_.archived -and $_.depends -and $_.status -notin @('doing', 'done', 'dropped', 'archived') })) {
+        $ds = Get-DependencyState $t $all
+        if ($ds.DoneReady) {
+            $rulesText = ConvertTo-DependsText @((ConvertFrom-DependsText $t.depends).Rules | Where-Object { $_.Do -eq 'done' })
+            $plan.Add([pscustomobject]@{ Kind = 'done'; Task = $t; Note = "依存の条件を満たしたので完了（$rulesText）" })
+        }
+    }
+    $out = @($plan | ForEach-Object { "$($_.Task.id): $($_.Note)" })
+    if ($NoWrite -or -not $plan.Count) { return $out }
+    $nowText = $Now.ToString('yyyy-MM-ddTHH:mm:sszzz')
+    $msg = "[$me] auto: $(@($plan | ForEach-Object { "$($_.Kind) $($_.Task.id)" }) -join ', ')"
+    $lock = Enter-ControlLock $Config
+    try {
+        $paths = [System.Collections.Generic.List[string]]::new()
+        foreach ($p in $plan) {
+            $text = Read-LoopText $p.Task.path
+            if ($p.Kind -eq 'archive') { $text = Set-FrontMatterValue $text 'status' 'archived' }
+            else {
+                $text = Set-FrontMatterValue $text 'status' 'done'
+                $text = Set-FrontMatterValue $text 'claimed_by' ''
+            }
+            $text = Set-FrontMatterValue $text 'updated' $nowText
+            $text = Add-TaskLogLine $text $me $p.Note
+            Write-LoopText $p.Task.path $text
+            $rel = Get-RelPath $repo $p.Task.path
+            $paths.Add($rel)
+            if ($p.Kind -in @('done', 'archive')) {
+                $destDir = if ($p.Kind -eq 'done') { 'archive' } else { 'archived' }
+                $dest = Join-Path (Split-Path -Parent (Split-Path -Parent $p.Task.path)) "$destDir/$($p.Task.id).md"
+                New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
+                Invoke-Git $repo @('add', '--', $rel) | Out-Null
+                $mv = Invoke-Git $repo @('mv', '--', $rel, (Get-RelPath $repo $dest))
+                if ($mv.Code -ne 0) { throw "git mv: $($mv.Text.Trim())" }
+                $paths.Add((Get-RelPath $repo $dest))
+            }
+        }
+        Invoke-Git $repo (@('add', '-A', '--') + @($paths)) | Out-Null
+        $c = Invoke-Git $repo (@('commit', '-m', $msg, '--') + @($paths))
+        if ($c.Code -ne 0) { throw "commit: $($c.Text.Trim())" }
+    }
+    finally { Exit-ControlLock $lock }
+    if (-not (Invoke-Git $repo @('status', '--porcelain')).Text.Trim()) { Sync-ControlRepo $Config -Message $msg | Out-Null }
+    return $out
 }
 
 function Get-AgeHours {
@@ -322,6 +477,7 @@ function Get-KickConfig {
         settledCloseMinutes  = 5        # 入力待ちがこの分続き、担当したタスクが判断待ち・完了などになったら、セッションとウィンドウを終わらせる（0 なら終わらせない。close-watch.ps1）
         settledCloseResumed  = $true    # auto-resume-global が再開したセッションも、上と同じ条件で終わらせる（auto-loop のタスクに触れたものだけ）
         intervalMinutes      = 0        # この分ごとにも kick.ps1 を起動する（0 なら使わない。15・30 など）。起こすかどうかは同じ判断
+        archiveAfterDays     = 7        # 見回りが、完了（archive/ の done）から この日数 経ったタスクを archived にして archived/ に移す（完了の割合の母数から外す。0 なら行わない）
         pollMinutes          = 3        # この分ごとに、ダッシュボードの即時実行の印（state/kick/<ID>.json）を見に行く（kick-poll.ps1。タスク AutoLoopKickPoll。0 なら見ない）
         holdAwake            = $true    # 見回りのとき、作業中のセッション（busyMinutes の内に作業の記録がある）があれば、次の見回りまで PC のスリープを止める（hold-awake.ps1）
         recordSleep          = $true    # 見回りのとき、直近のスリープ（入った時刻・理由・復帰）を Windows のイベント ログから読み、PC の状況の lastSleep とログに書く
@@ -934,7 +1090,7 @@ function Move-KickRequest {
 #   道具の名前（claude など）・any・自分に合う・完了などは回さない
 function Get-KickEscalationTarget {
     param([string]$Me, $Task)
-    if (-not $Task -or $Task.status -in @('done', 'dropped', 'draft')) { return '' }
+    if (-not $Task -or $Task.status -in @('done', 'dropped', 'archived', 'draft')) { return '' }
     if ($Task.claimedBy) { return $(if ($Task.claimedBy -ne $Me) { [string]$Task.claimedBy } else { '' }) }
     $a = [string]$Task.assignee
     if (-not $a -or (Test-LoopAssignee $Me $a)) { return '' }
@@ -1296,7 +1452,7 @@ function Get-SessionTaskRefs {
 function Get-HeldTasks {
     param($Config, [string[]]$TaskIds, [string[]]$SessionIds)
     $me = [string]$Config.agentId
-    $settled = @('waiting', 'review', 'blocked', 'done', 'dropped', 'ready')
+    $settled = @('waiting', 'review', 'blocked', 'done', 'dropped', 'archived', 'ready')
     try { $all = @(Get-LoopTasks $Config); $marks = @(Get-ActiveMarks) } catch { return $null }
     $held = @(); $seen = @()
     foreach ($id in @($TaskIds)) {
@@ -1348,7 +1504,7 @@ function Get-KeepSessionTasks {
     # 空の配列は、関数の戻り値にすると $null になる（「読めない」と区別できない）ので、カンマで包んで返す
     if (-not @($TaskIds).Count) { return , @() }
     try { $all = @(Get-LoopTasks $Config) } catch { return $null }
-    return , @($all | Where-Object { $_.id -in @($TaskIds) -and $_.keepSession -and $_.status -notin @('done', 'dropped') })
+    return , @($all | Where-Object { $_.id -in @($TaskIds) -and $_.keepSession -and $_.status -notin @('done', 'dropped', 'archived') })
 }
 
 # セッションを終わらせてはいけない理由（無ければ ''）。セッションの記録（本体。再開元も）から探す:

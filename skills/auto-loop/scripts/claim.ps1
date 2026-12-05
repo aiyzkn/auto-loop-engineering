@@ -111,7 +111,7 @@ function Test-Assignee([string]$Assignee) {
 }
 
 if ($Action -in @('claim', 'takeover')) {
-    if ($rel -like '*/archive/*') { Stop-With 2 "NG $Task は保管済み（archive）" }
+    if ($rel -like '*/archive/*' -or $rel -like '*/archived/*') { Stop-With 2 "NG $Task は保管済み（$(if ($rel -like '*/archived/*') { 'archived' } else { 'archive' })）" }
     $last = ''
     for ($try = 1; $try -le 3; $try++) {
         if ((Invoke-Git $repo @('status', '--porcelain', '--', $rel)).Text.Trim()) {
@@ -124,7 +124,7 @@ if ($Action -in @('claim', 'takeover')) {
         $text = Read-LoopText $file.FullName
         $fm = Get-FrontMatter $text
         $st = [string]$fm['status']; $owner = [string]$fm['claimed_by']
-        if ($st -in @('done', 'dropped')) { Stop-With 2 "NG $Task は $st" }
+        if ($st -in @('done', 'dropped', 'archived')) { Stop-With 2 "NG $Task は $st" }
         if ($st -eq 'draft') { Stop-With 2 "NG $Task は draft（人が書きかけ）。status を ready にしてもらう" }
         if (Test-FrontMatterFlag ([string]$fm['paused'])) { Stop-With 2 "NG $Task は一時停止中（paused: $($fm['paused'])）。利用者が paused を外すまで着手・再開しない" }
         if (-not (Test-Assignee ([string]$fm['assignee']))) { Stop-With 2 "NG $Task の assignee は $($fm['assignee'])（自分は $me）" }
@@ -134,6 +134,14 @@ if ($Action -in @('claim', 'takeover')) {
             Stop-With 2 "NG $Task は $owner が担当中 $stale"
         }
         if ($owner -eq $me -and $Action -eq 'claim') { Assert-SessionOwner }
+        # 依存（depends）の「開始」の条件を満たしていなければ着手しない（自分が担当を続けるときは見ない。20261205-loop-control-archive-dependence）
+        if ($fm['depends'] -and $owner -ne $me) {
+            $self = @(Get-LoopTasks $cfg -IncludeArchive | Where-Object { $_.id -eq $Task }) | Select-Object -First 1
+            if ($self) {
+                $ds = Get-DependencyState $self @(Get-LoopTasks $cfg -IncludeArchive)
+                if ($ds.StartBlocked) { Stop-With 2 "NG $Task は $($ds.Notes -join ' / ')" }
+            }
+        }
 
         $now = Get-NowIso
         $msg = if ($owner -and $owner -ne $me) { "takeover（$owner から引き継ぎ）" } elseif ($owner -eq $me) { 'claim（継続）' } else { 'claim' }

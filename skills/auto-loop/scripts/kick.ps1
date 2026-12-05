@@ -171,7 +171,7 @@ if ($Trigger -eq 'now') {
     #     （エスカレーション。見送らない）。この PC が忙しい・無効のときも回す。回された依頼（escalatedFrom あり）は、もう回さない
     if ($req.task) {
         $null = Update-ControlRepo $cfg
-        $rt0 = @(Get-LoopTasks $cfg | Where-Object { $_.id -eq [string]$req.task -and $_.status -notin @('done', 'dropped', 'draft') }) | Select-Object -First 1
+        $rt0 = @(Get-LoopTasks $cfg | Where-Object { $_.id -eq [string]$req.task -and $_.status -notin @('done', 'dropped', 'archived', 'draft') }) | Select-Object -First 1
         $to = if ($rt0) { Get-KickEscalationTarget -Me $me -Task $rt0 } else { '' }
         $already = $false
         try { $already = [bool]([IO.File]::ReadAllText($req.path, $utf8) | ConvertFrom-Json).escalatedFrom } catch { }
@@ -307,7 +307,7 @@ $pullNote += $idleNote
 $allTasks = @(Get-LoopTasks $cfg)
 # 一時停止（paused）のタスクは、やることに数えない（着手・再開・即時実行のどれでも起こさない）
 $tasks = @($allTasks | Where-Object { -not $_.paused })
-$pausedCount = @($allTasks | Where-Object { $_.paused -and $_.status -notin @('done', 'dropped') }).Count
+$pausedCount = @($allTasks | Where-Object { $_.paused -and $_.status -notin @('done', 'dropped', 'archived') }).Count
 $repo = [string]$cfg.controlRepoPath
 # keep_session のタスクで、印のセッションのプロセスがまだ動いているものは、そのセッションが続ける（新しいセッションを起こして取り合わない）
 $heldByKept = @()
@@ -330,7 +330,9 @@ foreach ($t in @($tasks | Where-Object { $_.claimedBy -eq $me -and $_.status -in
         if ($rs.Settled) { $answered += $t; $mergedIds += $t.id }
     }
 }
-$ready = @($tasks | Where-Object { $_.status -eq 'ready' -and -not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee) })
+# 依存（depends）の「開始」の条件を満たしていない ready は、着手できるものに数えない
+$depAll = @(Get-LoopTasks $cfg -IncludeArchive)
+$ready = @($tasks | Where-Object { $_.status -eq 'ready' -and -not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee) -and -not (Get-DependencyState $_ $depAll).StartBlocked })
 $inbox = Get-InboxSummary $cfg
 $urgent = @($ready | Where-Object { $_.priority -eq 'urgent' }).Count + $inbox.Urgent
 $summary = "doing=$($doing.Count) 回答あり=$($answered.Count)$(if ($mergedIds.Count) { "（うちマージ済み=$($mergedIds -join ',')）" }) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent$(if ($pausedCount) { " 一時停止=$pausedCount" })$(if ($heldByKept.Count) { " 保つセッションが担当=$($heldByKept -join ',')" })"
@@ -339,7 +341,7 @@ $summary = "doing=$($doing.Count) 回答あり=$($answered.Count)$(if ($mergedId
 $reqTask = ''
 if ($script:request -and $script:request.task) {
     if (@($allTasks | Where-Object { $_.id -eq [string]$script:request.task -and $_.paused }).Count) { Skip "即時実行の指定のタスク $($script:request.task) は一時停止中（paused）" }
-    $rt = @($tasks | Where-Object { $_.id -eq [string]$script:request.task -and $_.status -notin @('done', 'dropped', 'draft') })
+    $rt = @($tasks | Where-Object { $_.id -eq [string]$script:request.task -and $_.status -notin @('done', 'dropped', 'archived', 'draft') })
     $rt = @($rt | Where-Object { $_.claimedBy -eq $me -or (-not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee)) })
     if ($rt.Count -eq 0) { Skip "即時実行の指定のタスク $($script:request.task) は、自分が着手・再開できるものでない（無い・完了・ほかの担当・assignee が違う）" }
     $reqTask = [string]$script:request.task
