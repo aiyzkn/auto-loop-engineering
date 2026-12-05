@@ -26,10 +26,13 @@ if (-not $NoPull) { $pull = Update-ControlRepo $cfg }
 $tasks = @(Get-LoopTasks $cfg -Project $Project -IncludeArchive:$All)
 # 同じアカウントで着手中の緊急・単独（AGENTS.md 7.3）。-Mine・-Project で絞る前の全体から見る
 $exclusive = @(Get-ExclusiveTasks $cfg @(Get-LoopTasks $cfg) $me | ForEach-Object { [pscustomobject]@{ project = $_.project; id = $_.id; priority = $_.priority; claimedBy = $_.claimedBy; title = $_.title } })
-if (-not $All) { $tasks = @($tasks | Where-Object { $_.status -notin @('done', 'dropped') }) }
+# 依存の判定と循環は、絞る前の全件（保管済みを含む）から見る
+$allForDeps = @(Get-LoopTasks $cfg -IncludeArchive)
+$cycles = @(Find-DependencyCycles $allForDeps)
+if (-not $All) { $tasks = @($tasks | Where-Object { $_.status -notin @('done', 'dropped', 'archived') }) }
 if ($Mine) { $tasks = @($tasks | Where-Object { $_.claimedBy -eq $me }) }
 
-$order = @{ waiting = 0; review = 1; blocked = 2; doing = 3; ready = 4; draft = 5; done = 6; dropped = 7 }
+$order = @{ waiting = 0; review = 1; blocked = 2; doing = 3; ready = 4; draft = 5; done = 6; dropped = 7; archived = 8 }
 $rows = foreach ($t in $tasks) {
     $age = Get-AgeHours $t.heartbeat
     $flag = ''
@@ -37,10 +40,13 @@ $rows = foreach ($t in $tasks) {
     if ($t.claimedBy -eq $me) { $flag = (@($flag, 'mine') | Where-Object { $_ }) -join ',' }
     if ($t.paused) { $flag = (@($flag, 'paused') | Where-Object { $_ }) -join ',' }
     if ($t.keepSession) { $flag = (@($flag, 'keep') | Where-Object { $_ }) -join ',' }
+    $ds = Get-DependencyState $t $allForDeps
+    if ($ds.StartBlocked -and $t.status -in @('ready', 'draft')) { $flag = (@($flag, 'deps') | Where-Object { $_ }) -join ',' }
     [pscustomobject]@{
         project = $t.project; id = $t.id; status = $t.status; stage = $t.stage; priority = $t.priority; order = $t.order
         assignee = $t.assignee; claimedBy = $t.claimedBy; ageHours = $age; flag = $flag; title = $t.title
         created = $t.created; paused = $t.paused; keepSession = $t.keepSession
+        depends = $t.depends; dependsBlocked = [bool]($ds.StartBlocked -and $t.status -in @('ready', 'draft')); dependsNote = (@($ds.Notes) + @($ds.Warnings)) -join ' / '
         sort = $(if ($order.ContainsKey($t.status)) { $order[$t.status] } else { 9 })
         prio = Get-PriorityRank $t.priority
         ord = Get-OrderKey $t.order
@@ -70,7 +76,7 @@ foreach ($m in $active) {
 if ($Json) {
     [pscustomobject]@{
         agentId = $me; controlRepo = $cfg.controlRepoPath; pulled = $(if ($pull) { $pull.Reason } else { 'skipped' })
-        inbox = $inbox; inboxUrgent = $inboxSummary.Urgent; tasks = @($rows | Select-Object * -ExcludeProperty sort, prio); idle = $idle; active = $active; exclusive = $exclusive
+        inbox = $inbox; inboxUrgent = $inboxSummary.Urgent; tasks = @($rows | Select-Object * -ExcludeProperty sort, prio); idle = $idle; active = $active; exclusive = $exclusive; dependencyCycles = $cycles
     } | ConvertTo-Json -Depth 5
     exit 0
 }
@@ -91,6 +97,10 @@ if ($rows.Count -gt 0) {
     $need = @($rows | Where-Object { $_.status -in @('waiting', 'review', 'blocked') })
     if ($need.Count) { Write-Output "人の対応が要る: $($need.Count) 件（waiting = 判断・承認待ち / review = マージ待ち / blocked = 外部の要因）" }
     $pausedRows = @($rows | Where-Object { $_.paused })
+    $depRows = @($rows | Where-Object { $_.dependsBlocked })
+    foreach ($r in $depRows) { Write-Output "依存待ち: $($r.id) — $($r.dependsNote)" }
+    foreach ($r in @($rows | Where-Object { -not $_.dependsBlocked -and $_.dependsNote })) { Write-Output "依存の注意: $($r.id) — $($r.dependsNote)" }
+    foreach ($c in $cycles) { Write-Output "依存の循環: $c（どれも着手できない。depends を直す）" }
     if ($pausedRows.Count) { Write-Output "一時停止（paused）: $($pausedRows.Count) 件。着手・再開しない（利用者が paused を外すまで）" }
     $stale = @($rows | Where-Object { $_.flag -match 'stale' })
     if ($stale.Count) { Write-Output "stale: $($stale.Count) 件（印が $($cfg.leaseHours) 時間より古い。引き継ぎは利用者の指示を得てから）" }

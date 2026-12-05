@@ -11,6 +11,8 @@
        running だけを書き換えて push する（Update-PcRunning。ダッシュボードの「Claude 実行中」）
     2. git ls-remote で指令リポジトリの先頭のコミットを見る（軽い）。前に見たものと同じで、手元に印も無ければ、何もせずに終わる（ログも書かない）
     3. 変わっていれば取り込む（作業ツリーに書きかけがあっても autostash で保つ。Update-ControlRepo）
+    3b. 自動処理（Invoke-TaskAutomation。Claude を使わない）: 完了から kick.archiveAfterDays 日経ったタスクを archived に、
+       依存（depends）の「完了」の条件を満たしたタスクを done にする。先頭が変わったときと、前に行ってから 60 分経ったとき
     4. 自分宛ての印があれば、kick.ps1 -Trigger now を別のプロセスで呼ぶ。印を消すか残すかは kick.ps1 が決める
        （起こした・起こせない理由が続くものは消す。ほかのセッションが動いている・上限の解除待ちは残して、次の見回りでやり直す）
   遅れは、最大で kick.pollMinutes 分 + セッションの起動の数十秒。
@@ -50,6 +52,10 @@ if ($remote) {
     elseif ($ls.Code -ne 0) { Write-LoopLog 'kick-poll' "指令リポジトリの先頭を見られなかった: $($ls.Text.Trim())" }
 }
 $changed = [bool]($head -and $head -ne $last)
+# 3b の自動処理を前に行った時刻（アーカイブは日数で決まるので、先頭が変わらなくても 60 分ごとに見る）
+$autoAt = $null
+if (Test-Path -LiteralPath $stateFile) { try { $autoAt = [datetimeoffset]::Parse([string]([IO.File]::ReadAllText($stateFile, $utf8) | ConvertFrom-Json).autoAt, [Globalization.CultureInfo]::InvariantCulture) } catch { } }
+$autoDue = (-not $autoAt) -or (([datetimeoffset]::Now - $autoAt).TotalMinutes -ge 60)
 
 # 1b. 利用率を PC の状況に反映する（先頭が変わっていなくても。変わったときだけ書く）
 $ur = Update-PcUsage $cfg -NoWrite:$DryRun
@@ -61,7 +67,7 @@ $rr = try { Update-PcRunning $cfg -Running @(Get-RunningTasks -BusyMinutes ([dou
 if ($DryRun) { Write-Output "INFO 実行中のタスク: $rr" }
 elseif ($rr -like 'written-local*' -or $rr -like 'failed*') { Write-LoopLog 'kick-poll' "実行中のタスクを PC の状況に反映: $rr" }
 
-if (-not $changed -and -not (Test-Path -LiteralPath $reqFile)) {
+if (-not $changed -and -not $autoDue -and -not (Test-Path -LiteralPath $reqFile)) {
     if ($DryRun) { Write-Output "SKIP 指令リポジトリの先頭は前と同じ（$(if ($head) { $head.Substring(0, 7) } else { '不明' })）で、即時実行の印も無い" }
     exit 0
 }
@@ -72,7 +78,20 @@ if ($changed) {
     if (-not $u.Ok) { Write-LoopLog 'kick-poll' "取り込めなかった（$($u.Reason)）。手元の版で判断する" }
     elseif (-not $DryRun) {
         New-Item -ItemType Directory -Force (Split-Path -Parent $stateFile) | Out-Null
-        [IO.File]::WriteAllText($stateFile, ([ordered]@{ head = $head; checkedAt = (Get-NowIso) } | ConvertTo-Json), $utf8)
+        [IO.File]::WriteAllText($stateFile, ([ordered]@{ head = $head; checkedAt = (Get-NowIso); autoAt = $(if ($autoAt) { $autoAt.ToString('yyyy-MM-ddTHH:mm:sszzz') } else { '' }) } | ConvertTo-Json), $utf8)
+    }
+}
+
+# 3b. 自動処理（アーカイブ・依存の完了。20261205-loop-control-archive-dependence）
+if ($changed -or $autoDue) {
+    $auto = try { @(Invoke-TaskAutomation $cfg -ArchiveAfterDays ([double]$kick.archiveAfterDays) -NoWrite:$DryRun) } catch { @("failed: $($_.Exception.Message)") }
+    if ($DryRun) { foreach ($a in $auto) { Write-Output "INFO 自動処理: $a" } }
+    else {
+        foreach ($a in $auto) { Write-LoopLog 'auto' $a }
+        New-Item -ItemType Directory -Force (Split-Path -Parent $stateFile) | Out-Null
+        $st = [ordered]@{ head = $last; checkedAt = ''; autoAt = (Get-NowIso) }
+        if (Test-Path -LiteralPath $stateFile) { try { $o = [IO.File]::ReadAllText($stateFile, $utf8) | ConvertFrom-Json; $st.head = [string]$o.head; $st.checkedAt = [string]$o.checkedAt } catch { } }
+        [IO.File]::WriteAllText($stateFile, ($st | ConvertTo-Json), $utf8)
     }
 }
 
