@@ -479,6 +479,8 @@ function Get-KickConfig {
         intervalMinutes      = 0        # この分ごとにも kick.ps1 を起動する（0 なら使わない。15・30 など）。起こすかどうかは同じ判断
         archiveAfterDays     = 7        # 見回りが、完了（archive/ の done）から この日数 経ったタスクを archived にして archived/ に移す（完了の割合の母数から外す。0 なら行わない）
         pollMinutes          = 3        # この分ごとに、ダッシュボードの即時実行の印（state/kick/<ID>.json）を見に行く（kick-poll.ps1。タスク AutoLoopKickPoll。0 なら見ない）
+        holdAwake            = $true    # 見回りのとき、作業中のセッション（busyMinutes の内に作業の記録がある）があれば、次の見回りまで PC のスリープを止める（hold-awake.ps1）
+        recordSleep          = $true    # 見回りのとき、直近のスリープ（入った時刻・理由・復帰）を Windows のイベント ログから読み、PC の状況の lastSleep とログに書く
         weeklyAtReset        = $true    # 週の上限の解除時刻（の 6 分後）に、毎週 PC を起こして kick.ps1 を起動する（タスク AutoLoopKickWeekly）
         weeklyResetAt        = ''       # 週の解除の曜日・時刻を手で決める（例 'Thu 08:00'）。空なら、セッションの記録の週の上限の resetsAt から取る
         statusEveryMinutes   = 60       # PC の状況（指令リポジトリの state/pcs/<ID>.json）を、中身が変わらなくてもこの分ごとに書き直す（0 なら書かない）
@@ -1911,6 +1913,116 @@ function Update-PcRunning {
     if ((Invoke-Git $repo @('status', '--porcelain')).Text.Trim()) { return 'written-local' }
     $r = Sync-ControlRepo $Config -Message "[$id] pc-running"
     if ($r.Ok) { return 'written-pushed' } else { return "written-local（push できなかった: $($r.Reason)）" }
+}
+
+# 直近のスリープ（入った時刻・理由・戻った時刻・戻したもの）を、Windows のイベント ログから機械的に読む（Claude を使わない。20261205-loopkit-check-sleep-timing）。
+#   Power-Troubleshooter の ID 1（復帰）: SleepTime・WakeTime（UTC）・WakeSourceType（1 = 電源ボタンなど利用者の操作、8 = スリープ解除タイマー）・WakeSourceText（タイマーならタスク名を含む）
+#   Kernel-Power の ID 42（スリープに入る）: Reason（4 = Application API〈auto-resume-global の sleep-on-limit などスクリプト〉、7 = System Idle〈Windows のアイドル〉、0 = 電源ボタン・ふた）
+# Windows 以外・読めないときは $null。時刻はローカルの ISO（+09:00 など）
+function Get-LastSleepRecord {
+    if (-not $IsWindows) { return $null }
+    try {
+        $w = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1; ProviderName = 'Microsoft-Windows-Power-Troubleshooter' } -MaxEvents 1 -ErrorAction Stop
+    }
+    catch { return $null }
+    $d = @{}
+    foreach ($x in @(([xml]$w.ToXml()).Event.EventData.Data)) { $d[[string]$x.GetAttribute('Name')] = [string]$x.InnerText }   # 空の項目は #text が無い
+    $parse = { param([string]$s) try { [datetimeoffset]::Parse($s, [Globalization.CultureInfo]::InvariantCulture).ToLocalTime() } catch { $null } }
+    $slept = & $parse $d['SleepTime']; $woke = & $parse $d['WakeTime']
+    if (-not $slept -or -not $woke) { return $null }
+    $reasonCode = $null
+    try {
+        # 入った時刻の前後 3 分の ID 42。時計の合わせ直しで少しずれることがある
+        $from = $slept.LocalDateTime.AddMinutes(-3); $to = $slept.LocalDateTime.AddMinutes(3)
+        $s = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 42; ProviderName = 'Microsoft-Windows-Kernel-Power'; StartTime = $from; EndTime = $to } -MaxEvents 1 -ErrorAction Stop
+        foreach ($x in @(([xml]$s.ToXml()).Event.EventData.Data)) { if ([string]$x.GetAttribute('Name') -eq 'Reason') { $reasonCode = [int]$x.InnerText } }
+    }
+    catch { }
+    $reason = switch ($reasonCode) { 0 { 'button-or-lid' } 4 { 'application-api' } 7 { 'system-idle' } $null { 'unknown' } default { "code-$reasonCode" } }
+    $wakeType = 0; [void][int]::TryParse([string]$d['WakeSourceType'], [ref]$wakeType)
+    $wake = switch ($wakeType) { 1 { 'user' } 8 { 'timer' } default { "type-$wakeType" } }
+    $wakeTask = ''
+    if ($d['WakeSourceText'] -match "NT TASK\\([^']+)'") { $wakeTask = $Matches[1] }
+    $fmt = 'yyyy-MM-ddTHH:mm:sszzz'
+    return [ordered]@{
+        sleptAt  = $slept.ToString($fmt)
+        wokeAt   = $woke.ToString($fmt)
+        hours    = [math]::Round(($woke - $slept).TotalHours, 2)
+        reason   = $reason
+        wake     = $wake
+        wakeTask = $wakeTask
+    }
+}
+
+# 直近のスリープ（Get-LastSleepRecord）を、PC の状況（state/pcs/<agentId>.json）の lastSleep に書く。kick-poll.ps1 が見回りのたびに呼ぶ。
+# 入った時刻が前と同じなら書かない。usageBefore に、書く前の usage（スリープ前に見回りが載せた値）を写す。kick-poll.ps1 は Update-PcUsage より先に呼ぶ。
+# 戻り値: [pscustomobject]@{ Result = 'written-pushed' / 'written-local…' / 'unchanged' / 'no-record' / 'no-status' / 'changed（書かない）' / 'failed: …'; Record = 書いた lastSleep }
+function Update-PcSleep {
+    param($Config, $Record = (Get-LastSleepRecord), [switch]$NoWrite)
+    $res = { param($r, $rec = $null) [pscustomobject]@{ Result = $r; Record = $rec } }
+    if (-not $Record) { return (& $res 'no-record') }
+    $repo = [string]$Config.controlRepoPath
+    if (-not $repo -or -not (Test-Path -LiteralPath $repo)) { return (& $res 'failed: 指令リポジトリが無い') }
+    $id = [string]$Config.agentId
+    $rel = "state/pcs/$id.json"
+    $file = Join-Path $repo $rel
+    if (-not (Test-Path -LiteralPath $file)) { return (& $res 'no-status') }
+    try { $doc = Read-JsonKeepText ([IO.File]::ReadAllText($file, $script:Utf8NoBom)) } catch { return (& $res "failed: 状況のファイルが読めない（$($_.Exception.Message)）") }
+    if ($doc -isnot [Newtonsoft.Json.Linq.JObject]) { return (& $res 'failed: 状況のファイルがオブジェクトでない') }
+    $old = $doc['lastSleep']
+    if ($old -is [Newtonsoft.Json.Linq.JObject] -and [string]$old['sleptAt'] -eq [string]$Record.sleptAt) { return (& $res 'unchanged') }
+    $rec = [ordered]@{}
+    foreach ($k in $Record.Keys) { $rec[$k] = $Record[$k] }
+    # 書く前の usage（スリープ前の見回りが載せた値）。ログ用の短い形も添える
+    # if を式にすると JObject が中身に展開されるので、代入で受ける
+    $before = $null
+    if ($doc['usage'] -is [Newtonsoft.Json.Linq.JObject]) { $before = $doc['usage'].DeepClone() }
+    if ($before) {
+        $parts = foreach ($pair in @(@('fiveHour', '5 時間'), @('sevenDay', '週'))) {
+            $win = $before[$pair[0]]
+            if ($win -isnot [Newtonsoft.Json.Linq.JObject] -or $null -eq $win['usedPercentage']) { continue }
+            $pct = ([double]$win['usedPercentage']).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture)
+            $rs = try { ([datetimeoffset]::Parse([string]$win['resetsAt'], [Globalization.CultureInfo]::InvariantCulture)).ToLocalTime().ToString('MM/dd HH:mm') } catch { '' }
+            "$($pair[1]) $pct%$(if ($rs) { "（解除 $rs）" })"
+        }
+        $cap = try { ([datetimeoffset]::Parse([string]$before['capturedAt'], [Globalization.CultureInfo]::InvariantCulture)).ToLocalTime().ToString('MM/dd HH:mm') } catch { '' }
+        if ($parts) { $rec.usageBeforeText = (@($parts) -join '・') + $(if ($cap) { "（$cap 時点）" } else { '' }) }
+    }
+    if ($NoWrite) { return (& $res 'changed（書かない）' $rec) }
+    $lock = Enter-ControlLock $Config
+    try {
+        $plain = [ordered]@{}
+        foreach ($k in $Record.Keys) { $plain[$k] = $Record[$k] }
+        $tok = Read-JsonKeepText (([pscustomobject]$plain) | ConvertTo-Json -Depth 4)
+        if ($before) { $tok['usageBefore'] = $before }
+        $doc['lastSleep'] = $tok
+        $text = $doc.ToString([Newtonsoft.Json.Formatting]::Indented) -replace "`r`n", "`n"
+        Write-LoopText $file ($text + "`n")
+        Invoke-Git $repo @('add', '--', $rel) | Out-Null
+        $c = Invoke-Git $repo @('commit', '-m', "[$id] pc-sleep", '--', $rel)
+        if ($c.Code -ne 0) { return (& $res "failed: commit $($c.Text.Trim())" $rec) }
+    }
+    catch { return (& $res "failed: $($_.Exception.Message)" $rec) }
+    finally { Exit-ControlLock $lock }
+    if ((Invoke-Git $repo @('status', '--porcelain')).Text.Trim()) { return (& $res 'written-local' $rec) }
+    $r = Sync-ControlRepo $Config -Message "[$id] pc-sleep"
+    if ($r.Ok) { return (& $res 'written-pushed' $rec) } else { return (& $res "written-local（push できなかった: $($r.Reason)）" $rec) }
+}
+
+# スリープの記録を 1 行にする（ログ用）。$Rec は Update-PcSleep の Record
+function Format-SleepRecord {
+    param($Rec)
+    $reasonText = switch ([string]$Rec.reason) {
+        'system-idle' { 'System Idle（Windows のアイドル。スリープを止める要求が無かった）' }
+        'application-api' { 'Application API（スクリプト。上限のスリープなど）' }
+        'button-or-lid' { '電源ボタン・ふた' }
+        default { [string]$Rec.reason }
+    }
+    $wakeText = switch ([string]$Rec.wake) { 'user' { '利用者の操作' } 'timer' { "スリープ解除タイマー$(if ($Rec.wakeTask) { "（$($Rec.wakeTask)）" })" } default { [string]$Rec.wake } }
+    $t = { param($s) try { ([datetimeoffset]::Parse([string]$s, [Globalization.CultureInfo]::InvariantCulture)).ToLocalTime().ToString('MM/dd HH:mm') } catch { [string]$s } }
+    $line = "$(& $t $Rec.sleptAt) にスリープ → $(& $t $Rec.wokeAt) に復帰（$($Rec.hours) 時間）。理由: $reasonText。復帰: $wakeText"
+    if ($Rec.Contains('usageBeforeText') -and $Rec.usageBeforeText) { $line += "。直前の利用率: $($Rec.usageBeforeText)" }
+    return $line
 }
 
 Export-ModuleMember -Function *

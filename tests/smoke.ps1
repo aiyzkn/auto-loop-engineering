@@ -755,6 +755,30 @@ try {
     Check 'kick-poll -DryRun: 実行中のタスクの変化を出し、書かない' ($kpR2.Text -match 'INFO 実行中のタスク: changed' -and (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim() -eq $cntR) $kpR2.Text
     Run 'a' 'kick-poll.ps1' @('-SkipSystemChecks') | Out-Null
     Check 'kick-poll: 手が止まれば running から外す' (@((Get-Content $pcFile -Raw | ConvertFrom-Json).running | Where-Object { $_.task -eq '20991231-run' }).Count -eq 0) (Get-Content $pcFile -Raw)
+    # 直近のスリープを PC の状況の lastSleep に書く（20261205-loopkit-check-sleep-timing。イベント ログの代わりに記録を渡す）
+    $env:AUTO_LOOP_HOME = Join-Path $root 'home-a'
+    $cfgS = Get-LoopConfig
+    $recS = [ordered]@{ sleptAt = (& $isoNow -5); wokeAt = (& $isoNow -0.5); hours = 4.5; reason = 'system-idle'; wake = 'user'; wakeTask = '' }
+    $s1 = Update-PcSleep $cfgS -Record $recS
+    $pcSRaw = Get-Content $pcFile -Raw; $pcS = $pcSRaw | ConvertFrom-Json
+    Check 'スリープの記録: lastSleep に書いて push する（直前の利用率を usageBefore に写す。時刻は ISO）' ($s1.Result -eq 'written-pushed' -and $pcS.lastSleep.reason -eq 'system-idle' -and [double]$pcS.lastSleep.usageBefore.fiveHour.usedPercentage -eq 70 -and $pcSRaw -notmatch '"(sleptAt|wokeAt)": "\d{1,2}/' -and (Gx $a @('log', '-1', '--format=%s')).Text.Trim() -eq '[pc-a-claude] pc-sleep' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($s1.Result)`n$pcSRaw"
+    $cntS = (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim()
+    $s2 = Update-PcSleep $cfgS -Record $recS
+    Check 'スリープの記録: 入った時刻が同じなら書かない' ($s2.Result -eq 'unchanged' -and (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim() -eq $cntS) $s2.Result
+    $lineS = Format-SleepRecord $s1.Record
+    Check 'スリープの記録: ログの 1 行に理由・復帰・直前の利用率を書く' ($lineS -match 'System Idle' -and $lineS -match '利用者の操作' -and $lineS -match '直前の利用率: 5 時間 70%') $lineS
+    if ($IsWindows) {
+        # hold-awake.ps1: 後から起動したほうが前のものを置き換え、1 つだけ残る
+        $ha = Join-Path $scripts 'hold-awake.ps1'
+        $shellPath = (Get-Process -Id $PID).Path
+        $h1 = Start-Process -FilePath $shellPath -ArgumentList @('-NoProfile', '-File', "`"$ha`"", '-Minutes', '2') -WindowStyle Hidden -PassThru
+        Start-Sleep -Seconds 3
+        $h2 = Start-Process -FilePath $shellPath -ArgumentList @('-NoProfile', '-File', "`"$ha`"", '-Minutes', '2') -WindowStyle Hidden -PassThru
+        Start-Sleep -Seconds 4
+        $h1.Refresh(); $h2.Refresh()
+        Check 'hold-awake: 後から起動したほうが残り、前のものは止まる' ($h1.HasExited -and -not $h2.HasExited) "h1 exited=$($h1.HasExited) h2 exited=$($h2.HasExited)"
+        Stop-Process -Id $h2.Id -Force -ErrorAction SilentlyContinue
+    }
     Remove-Item $runMark -Force
     Remove-Item (Join-Path $root 'home-a/state/kick.json') -Force
     $cfgK.kick.enabled = $false
