@@ -215,7 +215,7 @@ function Find-TaskFile {
     $dirs = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { -not $Project -or $_.Name -eq $Project })
     $hits = @()
     foreach ($d in $dirs) {
-        foreach ($sub in @('tasks', 'archive')) {
+        foreach ($sub in @('tasks', 'archive', 'archived')) {
             $p = Join-Path $d.FullName "$sub/$Task.md"
             if (Test-Path -LiteralPath $p) { $hits += (Get-Item -LiteralPath $p) }
         }
@@ -242,7 +242,7 @@ function Get-LoopTasks {
     $root = Join-Path $Config.controlRepoPath 'projects'
     $list = @()
     foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { -not $Project -or $_.Name -eq $Project })) {
-        $subs = @('tasks'); if ($IncludeArchive) { $subs += 'archive' }
+        $subs = @('tasks'); if ($IncludeArchive) { $subs += @('archive', 'archived') }   # archived/ = アーカイブ（完了から日が経ったもの）
         foreach ($sub in $subs) {
             $dir = Join-Path $d.FullName $sub
             if (-not (Test-Path -LiteralPath $dir)) { continue }
@@ -252,7 +252,7 @@ function Get-LoopTasks {
                 $list += [pscustomobject]@{
                     project   = $d.Name
                     id        = $f.BaseName
-                    status    = $(if ($sub -eq 'archive' -and -not (& $get 'status')) { 'done' } elseif (& $get 'status') { & $get 'status' } else { '?' })
+                    status    = $(if ($sub -eq 'archived' -and -not (& $get 'status')) { 'archived' } elseif ($sub -eq 'archive' -and -not (& $get 'status')) { 'done' } elseif (& $get 'status') { & $get 'status' } else { '?' })
                     stage     = & $get 'stage'
                     priority  = & $get 'priority'
                     order     = & $get 'order'
@@ -267,7 +267,7 @@ function Get-LoopTasks {
                     # 一時停止（利用者が付ける。着手・再開・自動起動の対象にしない）と、セッションを終わらせない印（見張りが閉じない）
                     paused      = Test-FrontMatterFlag (& $get 'paused')
                     keepSession = Test-FrontMatterFlag (& $get 'keep_session')
-                    archived  = ($sub -eq 'archive')
+                    archived  = ($sub -in @('archive', 'archived'))   # 保管済み（tasks/ の外）
                     path      = $f.FullName
                 }
             }
@@ -368,7 +368,8 @@ function Find-DependencyCycles {
 }
 
 # 見回り（kick-poll.ps1）の自動処理。Claude を使わない
-#   1. archive/ の done で、updated から ArchiveAfterDays 日経ったものを archived にする
+#   1. archive/ の done で、updated から ArchiveAfterDays 日経ったものを archived にして archived/ に移す
+#      （ダッシュボードは完了をファイルの数で数えるので、フォルダで分ける。古いダッシュボードでも母数から外れる）
 #   2. 依存の「完了」の規則を満たしたタスク（tasks/ の、doing でないもの）を done にして archive/ に移す（doing は次の見回りで見直す）
 # まとめて 1 コミットにし、作業ツリーにほかの変更が無ければ push する。戻り値: 行った（-NoWrite なら行うはずの）処理の説明の配列
 function Invoke-TaskAutomation {
@@ -378,7 +379,7 @@ function Invoke-TaskAutomation {
     $all = @(Get-LoopTasks $Config -IncludeArchive)
     $plan = [System.Collections.Generic.List[object]]::new()
     if ($ArchiveAfterDays -gt 0) {
-        foreach ($t in @($all | Where-Object { $_.archived -and $_.status -eq 'done' })) {
+        foreach ($t in @($all | Where-Object { $_.archived -and $_.status -eq 'done' -and (Split-Path -Leaf (Split-Path -Parent $_.path)) -eq 'archive' })) {
             $u = $null; try { $u = [datetimeoffset]::Parse([string]$t.updated, [Globalization.CultureInfo]::InvariantCulture) } catch { }
             if ($u -and ($Now - $u).TotalDays -ge $ArchiveAfterDays) { $plan.Add([pscustomobject]@{ Kind = 'archive'; Task = $t; Note = "完了から $([math]::Floor(($Now - $u).TotalDays)) 日経ったのでアーカイブ（archived）" }) }
         }
@@ -409,8 +410,9 @@ function Invoke-TaskAutomation {
             Write-LoopText $p.Task.path $text
             $rel = Get-RelPath $repo $p.Task.path
             $paths.Add($rel)
-            if ($p.Kind -eq 'done') {
-                $dest = Join-Path (Split-Path -Parent (Split-Path -Parent $p.Task.path)) "archive/$($p.Task.id).md"
+            if ($p.Kind -in @('done', 'archive')) {
+                $destDir = if ($p.Kind -eq 'done') { 'archive' } else { 'archived' }
+                $dest = Join-Path (Split-Path -Parent (Split-Path -Parent $p.Task.path)) "$destDir/$($p.Task.id).md"
                 New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
                 Invoke-Git $repo @('add', '--', $rel) | Out-Null
                 $mv = Invoke-Git $repo @('mv', '--', $rel, (Get-RelPath $repo $dest))
@@ -475,7 +477,7 @@ function Get-KickConfig {
         settledCloseMinutes  = 5        # 入力待ちがこの分続き、担当したタスクが判断待ち・完了などになったら、セッションとウィンドウを終わらせる（0 なら終わらせない。close-watch.ps1）
         settledCloseResumed  = $true    # auto-resume-global が再開したセッションも、上と同じ条件で終わらせる（auto-loop のタスクに触れたものだけ）
         intervalMinutes      = 0        # この分ごとにも kick.ps1 を起動する（0 なら使わない。15・30 など）。起こすかどうかは同じ判断
-        archiveAfterDays     = 7        # 見回りが、完了（archive/ の done）から この日数 経ったタスクを archived にする（完了の割合の母数から外す。0 なら行わない）
+        archiveAfterDays     = 7        # 見回りが、完了（archive/ の done）から この日数 経ったタスクを archived にして archived/ に移す（完了の割合の母数から外す。0 なら行わない）
         pollMinutes          = 3        # この分ごとに、ダッシュボードの即時実行の印（state/kick/<ID>.json）を見に行く（kick-poll.ps1。タスク AutoLoopKickPoll。0 なら見ない）
         weeklyAtReset        = $true    # 週の上限の解除時刻（の 6 分後）に、毎週 PC を起こして kick.ps1 を起動する（タスク AutoLoopKickWeekly）
         weeklyResetAt        = ''       # 週の解除の曜日・時刻を手で決める（例 'Thu 08:00'）。空なら、セッションの記録の週の上限の resetsAt から取る

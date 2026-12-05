@@ -417,8 +417,9 @@ try {
     Run 'a' 'sync.ps1' @('-Message', 'age') | Out-Null
     $au0 = @(Invoke-TaskAutomation $cfgD -ArchiveAfterDays 10 -NoWrite)
     $au2 = @(Invoke-TaskAutomation $cfgD -ArchiveAfterDays 7)
-    $arch = [IO.File]::ReadAllText($dAArch, $utf8)
-    Check 'アーカイブ: 日数に満たなければしない・満たせば archived にしてログを足し push する' (-not ($au0 -match $dAId) -and ($au2 -match $dAId) -and $arch -match '(?m)^status: archived' -and $arch -match 'アーカイブ（archived）' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($au0 -join ' / ') // $($au2 -join ' / ')"
+    $dAArchived = Join-Path $a "projects/demo/archived/$dAId.md"
+    $arch = if (Test-Path $dAArchived) { [IO.File]::ReadAllText($dAArchived, $utf8) } else { '' }
+    Check 'アーカイブ: 日数に満たなければしない・満たせば archived にして archived/ に移し、ログを足し push する' (-not ($au0 -match $dAId) -and ($au2 -match $dAId) -and -not (Test-Path $dAArch) -and $arch -match '(?m)^status: archived' -and $arch -match 'アーカイブ（archived）' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($au0 -join ' / ') // $($au2 -join ' / ')"
     $ds2 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
     $ds3 = (Run 'a' 'status.ps1' @('-Json', '-NoPull', '-All')).Text | ConvertFrom-Json
     $ca = Run 'a' 'claim.ps1' @('claim', $dAId)

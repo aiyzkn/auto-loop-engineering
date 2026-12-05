@@ -60,8 +60,8 @@
 
 ### アーカイブ（`archived`）
 
-- 完了（`archive/` の `status: done`）から一定の日数（PC の設定 `kick.archiveAfterDays`。既定 7 日）が経つと、PC の見回り（`kick-poll.ps1`。Claude を使わない）が `status: archived` に書き換え、ログに 1 行足す。`dropped` はそのまま
-- `archived` は、完了の割合の母数に入れない（ダッシュボードは別に数える）。戻すときは、ほかの完了と同じく `tasks/` に移して `ready` などにする
+- 完了（`archive/` の `status: done`）から一定の日数（PC の設定 `kick.archiveAfterDays`。既定 7 日）が経つと、PC の見回り（`kick-poll.ps1`。Claude を使わない）が `status: archived` に書き換えて `projects/<案件>/archived/` に移し、ログに 1 行足す（ダッシュボードは完了をファイルの数で数えるので、フォルダで分ける）。`dropped` はそのまま
+- `archived` は、完了の割合の母数に入れない（ダッシュボードは別に数える）。戻すときは、ほかの完了と同じく `tasks/` に移して `ready` などにする。ID の重なりは `tasks/`・`archive/`・`archived/` のすべてで見る
 
 ### 依存（`depends`）
 

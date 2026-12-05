@@ -41,7 +41,7 @@ $base = '{0}-{1}' -f (Get-Date).ToString('yyyyMMdd'), $Slug
 $projectsDir = Join-Path $repo 'projects'
 function Test-TaskIdUsed([string]$Id) {
     foreach ($d in @(Get-ChildItem -LiteralPath $projectsDir -Directory)) {
-        foreach ($sub in @('tasks', 'archive')) {
+        foreach ($sub in @('tasks', 'archive', 'archived')) {
             if (Test-Path -LiteralPath (Join-Path $d.FullName "$sub/$Id.md")) { return $true }
         }
     }

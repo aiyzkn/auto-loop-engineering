@@ -111,7 +111,7 @@ function Test-Assignee([string]$Assignee) {
 }
 
 if ($Action -in @('claim', 'takeover')) {
-    if ($rel -like '*/archive/*') { Stop-With 2 "NG $Task は保管済み（archive）" }
+    if ($rel -like '*/archive/*' -or $rel -like '*/archived/*') { Stop-With 2 "NG $Task は保管済み（$(if ($rel -like '*/archived/*') { 'archived' } else { 'archive' })）" }
     $last = ''
     for ($try = 1; $try -le 3; $try++) {
         if ((Invoke-Git $repo @('status', '--porcelain', '--', $rel)).Text.Trim()) {
