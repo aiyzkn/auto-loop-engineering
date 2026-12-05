@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 <#
 .SYNOPSIS
   ダッシュボードの即時実行の印（指令リポジトリの state/kick/<agentId>.json）を見に行き、あれば kick.ps1 -Trigger now を呼ぶ。

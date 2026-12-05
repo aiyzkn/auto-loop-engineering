@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 <#
 .SYNOPSIS
   Claude Code のステータスラインに挟み、利用率（5 時間・週）を state/usage.json に書き出す。表示は元のコマンドに任せる。
