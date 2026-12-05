@@ -5,6 +5,8 @@
 .DESCRIPTION
   タスク AutoLoopKickPoll（install.ps1 -EnableKick で登録。kick.pollMinutes 分ごと。既定 3 分）が起動する。利用枠（トークン）を使わない。
     1. kick.enabled が true で、kick.pollMinutes が 0 より大きい（-DryRun では見ない）
+    1a. 作業中のセッションがあれば、hold-awake.ps1 を（見回りの間隔 × 2 + 2）分ぶん起動し直し、PC のスリープを止める（kick.holdAwake）
+    1a2. 直近のスリープ（入った時刻・理由・復帰）をイベント ログから読み、新しければ PC の状況の lastSleep とログ（[sleep]）に書く（kick.recordSleep）
     1b. 利用率（ステータスラインが書いた state/usage.json）の % か解除時刻が、PC の状況（state/pcs/<agentId>.json の usage）と違えば、
        usage だけを書き換えて push する（Update-PcUsage。kick.ps1 の判断を待たずに、ダッシュボードに今の値を届ける）
     1c. この PC で手を動かしているセッションが担当しているタスク（進行中の印。Get-RunningTasks）が、PC の状況の running と違えば、
@@ -18,7 +20,7 @@
 .PARAMETER DryRun
   判断だけを表示する（取り込みはする。kick.ps1 も -DryRun で呼ぶ。見た先頭のコミットは記録しない）
 .PARAMETER SkipSystemChecks
-  kick.ps1 に渡す（試験用）
+  kick.ps1 に渡す（試験用）。1a・1a2（実機のプロセス・イベント ログを見る）も飛ばす
 .EXAMPLE
   pwsh -NoProfile -File kick-poll.ps1 -DryRun
 #>
@@ -37,6 +39,36 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 $stateFile = Join-Path (Get-LoopHome) 'state/kick-poll.json'
 $repo = [string]$cfg.controlRepoPath
 $reqFile = Join-Path $repo "state/kick/$([string]$cfg.agentId).json"
+
+# 1a. 作業中のセッションがあれば、次の見回りまで PC のスリープを止める（kick.holdAwake。20261205-loopkit-check-sleep-timing）。
+#     Claude Code は作業中でもスリープを止めないので、タイマーで起こされた PC は、ほかの仕組みの抑止が解けた直後に眠る（無人のスリープ）。
+#     抑止の長さは見回りの間隔の 2 倍 + 2 分（見回りが 1 回飛んでも切れない）。作業中のセッションが無くなれば、そこで延ばさず、切れたあとは Windows の設定どおり
+if ($kick.holdAwake -and $IsWindows -and -not $SkipSystemChecks -and (Get-Process -Name 'claude' -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+    $busy = Get-BusySessions -ProjectsDir (Get-ClaudeProjectsDir) -BusyMinutes ([double]$kick.busyMinutes) -LongToolMinutes ([double]$kick.longToolMinutes)
+    if ($busy.Working.Count -gt 0) {
+        $holdMinutes = [int][math]::Min(240, [math]::Ceiling([double]$kick.pollMinutes * 2 + 2))
+        $w = $busy.Working[0]
+        $what = "$($w.Project) の $($w.SessionId.Substring(0, [math]::Min(8, $w.SessionId.Length)))$(if ($busy.Working.Count -gt 1) { " ほか $($busy.Working.Count - 1) 件" })"
+        if ($DryRun) { Write-Output "INFO 作業中のセッションがある（$what）。$holdMinutes 分スリープを止める（DryRun なので止めない）" }
+        else {
+            $already = [bool](Get-CimInstance Win32_Process -Filter "Name like 'p%sh%.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*hold-awake.ps1*' } | Select-Object -First 1)
+            $shell = (Get-Process -Id $PID).Path
+            Start-Process -FilePath $shell -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$(Join-Path $PSScriptRoot 'hold-awake.ps1')`"", '-Minutes', $holdMinutes)
+            if (-not $already) { Write-LoopLog 'kick-poll' "作業中のセッションがある（$what）。スリープを止める（$holdMinutes 分。見回りのたびに延ばす）" }
+        }
+    }
+}
+
+# 1a2. 直近のスリープを記録する（kick.recordSleep。入った時刻が前と同じなら何もしない。usage を書き換える 1b より先に）
+if ($kick.recordSleep -and -not $SkipSystemChecks) {
+    $sr = try { Update-PcSleep $cfg -NoWrite:$DryRun } catch { [pscustomobject]@{ Result = "failed: $($_.Exception.Message)"; Record = $null } }
+    if ($sr.Record -and $sr.Result -ne 'unchanged') {
+        $line = Format-SleepRecord $sr.Record
+        if ($DryRun) { Write-Output "INFO スリープ: $line（$($sr.Result)）" }
+        else { Write-LoopLog 'sleep' "$line（PC の状況: $($sr.Result)）" }
+    }
+    elseif ($sr.Result -like 'failed*') { Write-LoopLog 'kick-poll' "スリープの記録に失敗: $($sr.Result)" }
+}
 
 # 2. 先頭のコミットが変わったか
 $last = ''
