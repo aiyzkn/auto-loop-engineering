@@ -1,0 +1,8 @@
+# Muse のカスタムスキル用のメタデータである。Claude Code のスキルが SKILL.md の先頭に書く
+# frontmatter とは別物である。Muse に導入するときは、このファイルごと skills/auto-loop-muse/ を
+# Muse の custom-skills フォルダ（~/workspace/custom-skills/）に写す。
+name: "auto-loop-muse"
+title: "Auto Loop Muse"
+description: "指令リポジトリで cloud-muse に指名されたタスクの実施だけを行うときに使う"
+category: "Work and knowledge"
+include_in_prompt: true

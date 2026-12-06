@@ -44,6 +44,7 @@ skills/auto-loop/                 スキル（そのまま ~/.claude/skills/ に
   scripts/                        PowerShell 7 のスクリプト（下の表）
   assets/control-repo/            指令リポジトリのひな形
 skills/auto-resume-global/        上限の解除時刻に PC を起こして再開するスキル（正本。yzkn/skills に配布）
+skills/auto-loop-muse/            Muse 専用のカスタムスキル（正本。Claude Code には導入しない）
 docs/
   design.md                       設計と根拠、未解決の論点
   operations.md                   運用の手引き（人の動き・役割分担・落とし穴）
@@ -63,6 +64,18 @@ tests/smoke.ps1                   スクリプトの通し試験（一時フォ�
 | `kick.ps1` / `kick-session.ps1` | 起動時（ログオン時）・スリープ解除時（と、設定すれば一定間隔・週の上限の解除時刻）に、手を動かしているセッションが無く、やることがあれば新しいウィンドウでセッションを起こす（`install.ps1 -EnableKick` で有効にしたときだけ。Windows 専用。判断だけを見るのは `kick.ps1 -DryRun`） |
 | `close-watch.ps1` | 自動起動・自動再開したセッションの見張り。入力待ちになり、担当したタスクが判断待ち・完了などになったら、セッションを終わらせてウィンドウを閉じる（`kick-session.ps1`・`kick.ps1` が、ウィンドウを出さずに起動する） |
 | `hold-awake.ps1` | 指定した分だけ PC のスリープを止める。`kick-poll.ps1` が、作業中のセッションがあるときに見回りのたびに起動し直す（`kick.holdAwake`。Claude Code は作業中でもスリープを止めないため） |
+
+## Muse 専用のスキル（auto-loop-muse）
+
+`skills/auto-loop-muse/` は Muse 専用のカスタムスキルである。Claude Code には導入しない。Claude Code への導入は、既定の `skills/auto-loop` のままである。
+
+- **対象**: 指令リポジトリで `cloud-muse` に指名されたタスクの実施だけを行う。実施とは実装とテストとドキュメント執筆と推敲である。
+- **行わないこと**: タスクの起票やステータスの更新は行わない。指令リポジトリへの書き込みも行わない。実施の結果は会話と定期実行の報告で伝え、状態の更新は利用者またはほかのエージェントに任せる。
+- **導入**: このリポジトリの `skills/auto-loop-muse/` を、Muse の custom-skills フォルダ（`~/workspace/custom-skills/`）に写す。スキル名は `auto-loop-muse` である。フォルダ名と `skill.yaml` の `name` が `auto-loop-muse` で一致していることを確かめる。`skill.yaml` は Muse のカスタムスキル用のメタデータであり、Claude Code のスキルが `SKILL.md` の先頭に書く frontmatter とは別物である。
+- **定期実行**: Muse の `cron.add` で 20 分ごとの定期ジョブを作る。Windows の `kick.ps1` やタスクスケジューラ、`auto-resume-global` は使わない。1 回の実行では指名されたタスクを 1 件だけ進め、タスクがなければ何もしない。
+- **配布**: `yzkn/skills` への配布はしない。配布先は Claude Code のスキルだけを扱う。
+
+このスキルは筆者の環境（指令リポジトリ `aiyzkn/loop-control`、担当 ID `cloud-muse`、タイムゾーン `Asia/Tokyo`、定期ジョブの ID `loop-control-cloud-muse-20m`）に合わせて書いてある。自分の環境で使うときは、この 4 つを自分のものに読み替えること。
 
 ## 始め方
 
