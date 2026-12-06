@@ -72,7 +72,7 @@ tests/smoke.ps1                   スクリプトの通し試験（一時フォ�
 - **対象**: 指令リポジトリで `cloud-muse` に指名されたタスクの実施だけを行う。実施とは実装とテストとドキュメント執筆と推敲である。
 - **行わないこと**: タスクの起票やステータスの更新は行わない。指令リポジトリへの書き込みも行わない。実施の結果は会話と定期実行の報告で伝え、状態の更新は利用者またはほかのエージェントに任せる。
 - **導入**: このリポジトリの `skills/auto-loop-muse/` を、Muse の custom-skills フォルダ（`~/workspace/custom-skills/`）に写す。スキル名は `auto-loop-muse` である。フォルダ名と `skill.yaml` の `name` が `auto-loop-muse` で一致していることを確かめる。`skill.yaml` は Muse のカスタムスキル用のメタデータであり、Claude Code のスキルが `SKILL.md` の先頭に書く frontmatter とは別物である。
-- **定期実行**: Muse の `cron.add` で 20 分ごとの定期ジョブを作る。Windows の `kick.ps1` やタスクスケジューラ、`auto-resume-global` は使わない。1 回の実行では指名されたタスクを 1 件だけ進め、タスクがなければ何もしない。
+- **定期実行**: Muse の `cron.add` で 20 分ごとの定期ジョブを作る。Windows の `kick.ps1` やタスクスケジューラ、`auto-resume-global` は使わない。1 回の実行では指名されたタスクを 1 件だけ進め、指名されたタスクがなければ Muse 専用の手が空いた時の定義を 1 件だけ行う。
 - **配布**: `yzkn/skills` への配布はしない。配布先は Claude Code のスキルだけを扱う。
 
 このスキルは筆者の環境（指令リポジトリ `aiyzkn/loop-control`、担当 ID `cloud-muse`、タイムゾーン `Asia/Tokyo`、定期ジョブの ID `loop-control-cloud-muse-20m`）に合わせて書いてある。自分の環境で使うときは、この 4 つを自分のものに読み替えること。
