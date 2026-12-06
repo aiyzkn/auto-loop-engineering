@@ -112,6 +112,8 @@
 
 - [GitHub](/opt/hatch/connectors/github/CONNECTOR.md) for reading the control repository and reading and writing the work repositories through the official MCP server.
 
+- [Github Pat](~/workspace/custom-connectors/custom.github-pat/CONNECTOR.md) for creating proposal Issues in public repositories the token owner does not own, through a classic personal access token. The Muse GitHub App is not installed on those repositories, so it returns 403 there. Use the helper `~/workspace/custom-connectors/custom.github-pat/bin/gh_pat.py` for the Issue creation, never the GitHub connector.
+
 - Use `muse.connector_search` to find other connectors and `muse.skill_search` to find related skills.
 
 - If nothing here fits, look on the web for a maintained API or MCP server and set it up with [Custom Connectors and MCPs](/opt/muse/skills/custom-connector-setup/SKILL.md), or build a custom connector.
