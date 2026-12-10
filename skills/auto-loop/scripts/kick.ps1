@@ -18,6 +18,8 @@
        同じアカウントのほかのエージェントが緊急・単独のタスクを doing なら、緊急の ready が無い限り起こさない（AGENTS.md 7.3。Get-ExclusiveTasks）。
        どれも無ければ、手が空いたときの作業（idle。kick.idle が true で、前の idle から kick.idleMinIntervalHours 時間が過ぎているとき）
   起こしたセッションは /auto-loop next を実行する（指令リポジトリの AGENTS.md「7. 着手の順」）。
+  Claude in Chrome（kick.chrome = task。既定）: 即時実行の指定のタスク、または起こすきっかけのタスク（自分の doing・回答の届いたもの・着手できる ready）に
+  chrome: true があれば --chrome で、無ければ --no-chrome で起こす（手が空いたときの作業も --no-chrome）。kick.chrome = inherit なら、どちらも付けない。Get-KickChromeMode
   あわせて、kick.weeklyAtReset が true なら、週の上限の解除時刻（記録の resetsAt か kick.weeklyResetAt）を調べ、
   タスク AutoLoopKickWeekly の時刻が違っていれば登録し直す（1 の前に行う。DryRun では表示だけ）。
   2 のあと、auto-resume-global が再開して動いているセッション（state/running/<ID>.json）に、判断待ち・完了で終わらせる見張り（close-watch.ps1）を付ける
@@ -380,6 +382,10 @@ elseif ($kick.idle) {
 }
 if (-not $kind) { Skip "やることが無い（$summary）$pullNote" }
 
+# Claude in Chrome は、chrome: true のタスクのために起こすときだけ有効にする（kick.chrome。Get-KickChromeMode）
+$chromeSel = Get-KickChromeMode $kick $kind (@($doing) + @($answered) + @($ready)) $reqTask $allTasks
+if ($chromeSel.Mode) { $summary += " chrome=$($chromeSel.Mode)$(if ($chromeSel.Tasks.Count) { "（$($chromeSel.Tasks -join ',')）" })" }
+
 if ($DryRun) {
     Write-LoopLog 'kick' "DryRun: $kind を起こす判断（$summary）$pullNote"
     Write-Output "KICK $kind（DryRun。起こさない）: $summary$pullNote"
@@ -390,7 +396,7 @@ if ($DryRun) {
 $sessionId = [guid]::NewGuid().ToString()
 $launcher = Join-Path $PSScriptRoot 'kick-session.ps1'
 $shell = if ($arCfg.PSObject.Properties['shellPath'] -and $arCfg.shellPath -and (Test-Path -LiteralPath $arCfg.shellPath)) { [string]$arCfg.shellPath } else { (Get-Process -Id $PID).Path }
-$psArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$launcher`" -SessionId $sessionId -Kind $kind$(if ($reqTask) { " -Task $reqTask" })"
+$psArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$launcher`" -SessionId $sessionId -Kind $kind$(if ($reqTask) { " -Task $reqTask" })$(if ($chromeSel.Mode) { " -Chrome $($chromeSel.Mode)" })$(if ($chromeSel.Tasks.Count) { " -ChromeTasks $($chromeSel.Tasks -join ',')" })"
 $wt = if ($arCfg.PSObject.Properties['terminalPath']) { [string]$arCfg.terminalPath } else { '' }
 if (-not ($wt -and (Test-Path -LiteralPath $wt))) {
     $wtCmd = Get-Command wt.exe -ErrorAction SilentlyContinue

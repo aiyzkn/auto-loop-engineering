@@ -12,6 +12,7 @@ claimed_at:
 heartbeat_at:
 paused:
 keep_session:
+chrome:
 depends:
 source: {{source}}
 created: {{now}}

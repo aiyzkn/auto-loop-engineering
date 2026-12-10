@@ -17,7 +17,8 @@ param(
     [ValidateSet('inbox', 'direct', 'file', 'idle')][string]$Source = 'direct',     # idle = 手が空いたときの作業
     [string]$Assignee = 'any',
     [string]$Request = '',
-    [string]$RequestFile = ''
+    [string]$RequestFile = '',
+    [switch]$Chrome   # Claude in Chrome が要るタスク（chrome: true。自動起動はこのタスクのためのセッションだけ --chrome で起こす）
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'lib/AutoLoop.psm1') -Force
@@ -58,6 +59,12 @@ $map = [ordered]@{ '{{id}}' = $id; '{{title}}' = ($Title -replace '\r?\n', ' ');
     '{{priority}}' = $Priority; '{{source}}' = $Source; '{{assignee}}' = $Assignee; '{{now}}' = $now; '{{agent}}' = [string]$cfg.agentId; '{{request}}' = $Request.Trim()
 }
 foreach ($k in $map.Keys) { $text = $text.Replace($k, [string]$map[$k]) }
+if ($Chrome) {
+    # ひな形に chrome: の行が無い（古い指令リポジトリ）ときは、keep_session: の次（それも無ければ status: の次）に足す
+    if ($text -match '(?m)^chrome:.*$') { $text = $text -replace '(?m)^chrome:.*$', 'chrome: true' }
+    elseif ($text -match '(?m)^keep_session:.*$') { $text = $text -replace '(?m)^(keep_session:.*)$', "`$1`nchrome: true" }
+    else { $text = $text -replace '(?m)^(status:.*)$', "`$1`nchrome: true" }
+}
 
 New-Item -ItemType Directory -Force (Join-Path $projDir 'tasks') | Out-Null
 $path = Join-Path $projDir "tasks/$id.md"

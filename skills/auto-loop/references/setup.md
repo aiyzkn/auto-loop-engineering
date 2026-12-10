@@ -54,6 +54,7 @@ PC（とエージェント）ごとに 1 回行う。何度行っても安全（
    | `weeklyResetAt` | `''` | 週の解除の曜日・時刻を手で決める（例 `Thu 08:00`、`木 8:00`）。空なら、セッションの記録の週の上限（`rateLimitType` が `seven_day` 系）の `resetsAt` から取る（結果は `state/kick-weekly.json`） |
    | `statusEveryMinutes` | `60` | PC の状況（指令リポジトリの `state/pcs/<ID>.json`。判断・理由・セッションの数・次の復帰・週次の起動の時刻・直近 7 日の上限の窓）を、中身が変わらなくてもこの分ごとに書き直す（`0` なら書かない）。このファイルだけをコミットし、作業ツリーにほかの変更が無いときだけ push する。パスは書かない |
    | `permissionMode` / `remoteControl` | `auto` / `true` | 起こすセッションの権限モード・Remote Control |
+   | `chrome` | `task` | Claude in Chrome。`task` = 即時実行の指定のタスク、または起こすきっかけのタスク（自分の `doing`・回答の届いたもの・着手できる `ready`）に `chrome: true` があれば `--chrome`、無ければ `--no-chrome` で起こす（手が空いたときの作業も `--no-chrome`）。`inherit` = どちらも付けない（Claude Code の既定 `claudeInChromeDefaultEnabled` に従う）。上限からの再開（`auto-resume-global`）は対象外で、Claude Code の既定に従う |
    | `prompt` | 空 | 最初に送る指示（空なら既定の「`/auto-loop next` を実行」） |
 
    起こさなかった理由は `~/.claude/auto-loop/logs/auto-loop.log` の `[kick]` の行に残る

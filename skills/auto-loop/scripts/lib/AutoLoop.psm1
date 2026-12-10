@@ -267,6 +267,8 @@ function Get-LoopTasks {
                     # 一時停止（利用者が付ける。着手・再開・自動起動の対象にしない）と、セッションを終わらせない印（見張りが閉じない）
                     paused      = Test-FrontMatterFlag (& $get 'paused')
                     keepSession = Test-FrontMatterFlag (& $get 'keep_session')
+                    # Claude in Chrome が要るタスク（自動起動は、このタスクのためのセッションだけ --chrome で起こす）
+                    chrome      = Test-FrontMatterFlag (& $get 'chrome')
                     archived  = ($sub -in @('archive', 'archived'))   # 保管済み（tasks/ の外）
                     path      = $f.FullName
                 }
@@ -486,12 +488,31 @@ function Get-KickConfig {
         statusEveryMinutes   = 60       # PC の状況（指令リポジトリの state/pcs/<ID>.json）を、中身が変わらなくてもこの分ごとに書き直す（0 なら書かない）
         permissionMode       = 'auto'   # 起こすセッションの権限モード
         remoteControl        = $true    # --remote-control つきで起こす
+        chrome               = 'task'   # Claude in Chrome: task = chrome: true のタスクのために起こすときだけ --chrome、ほかは --no-chrome / inherit = どちらも付けない（Claude Code の既定に従う）
         prompt               = ''       # 最初に送る指示。空なら既定（/auto-loop next）
     }
     if ($Config.PSObject.Properties.Name -contains 'kick' -and $Config.kick) {
         foreach ($p in $Config.kick.PSObject.Properties) { if ($k.Contains($p.Name) -and $null -ne $p.Value) { $k[$p.Name] = $p.Value } }
     }
     return [pscustomobject]$k
+}
+
+# 自動起動のセッションで Claude in Chrome を有効にするか（kick.chrome）。Mode: on = --chrome / off = --no-chrome / 空 = どちらも付けない。
+# task（既定）: 即時実行の指定のタスクがあれば、その chrome で決める。無ければ、起こすきっかけのタスク（Candidates: 自分の doing・回答の届いたもの・着手できる ready）の
+# どれかに chrome: true があれば on。手が空いたときの作業（idle）は off。無人のセッションがログイン済みのブラウザを使える範囲と、拡張機能の取り合いを減らすため
+function Get-KickChromeMode {
+    param($Kick, [string]$Kind, $Candidates = @(), [string]$RequestTask = '', $AllTasks = @())
+    $r = { param($m, $ids) [pscustomobject]@{ Mode = $m; Tasks = @($ids) } }
+    if ([string]$Kick.chrome -eq 'inherit') { return (& $r '' @()) }
+    if ($Kind -eq 'idle') { return (& $r 'off' @()) }
+    if ($RequestTask) {
+        $t = @($AllTasks | Where-Object { $_.id -eq $RequestTask } | Select-Object -First 1)
+        if ($t.Count -and $t[0].chrome) { return (& $r 'on' @($RequestTask)) }
+        return (& $r 'off' @())
+    }
+    $ids = @($Candidates | Where-Object { $_.chrome } | ForEach-Object { $_.id } | Select-Object -Unique)
+    if ($ids.Count) { return (& $r 'on' $ids) }
+    return (& $r 'off' @())
 }
 
 # Claude Code のセッションの記録（~/.claude/projects/<プロジェクト>/<ID>.jsonl）の末尾 MaxBytes バイトを行に分けて返す。
