@@ -1152,6 +1152,30 @@ try {
         $c3 = Compare-Distribution $kitDir $KitRef $SkillsRepo $SkillsRef
         foreach ($x in $c3) { Check "配布先とそろっている: $($x.Name)（キット $KitRef / 配布先 $SkillsRef）" $x.Same "キット $($x.KitValue) / 配布先 $($x.DistValue)。キットを直したなら配布先に PR を出す（skills/auto-resume-global/DISTRIBUTION.md）" }
     }
+
+    Write-Output ''
+    Write-Output '14. claude の場所（claudePath が無くなったときの探し直し）'
+    $kitDir14 = Split-Path -Parent $PSScriptRoot
+    $fakeBin = Join-Path $root 'fake-bin'; New-Item -ItemType Directory -Force -Path $fakeBin | Out-Null
+    $fakeClaude = Join-Path $fakeBin 'claude.exe'; [IO.File]::WriteAllText($fakeClaude, '')
+    $oldPath = $env:PATH
+    foreach ($rel in @('skills/auto-resume-global/scripts/auto-resume.ps1', 'skills/auto-resume-global/scripts/resume-session.ps1')) {
+        $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $kitDir14 $rel), [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-ClaudePath' }, $true)
+        if (-not $fn) { Check "$rel に Resolve-ClaudePath がある" $false; continue }
+        . ([scriptblock]::Create($fn.Extent.Text))
+        try {
+            $env:PATH = $fakeBin
+            $r1 = Resolve-ClaudePath $fakeClaude
+            $r2 = Resolve-ClaudePath (Join-Path $root 'gone\claude.exe')
+            $env:PATH = Join-Path $root 'empty-bin'
+            $r3 = Resolve-ClaudePath (Join-Path $root 'gone\claude.exe')
+        } finally { $env:PATH = $oldPath }
+        $native = Join-Path $HOME '.local\bin\claude.exe'
+        Check "$(Split-Path -Leaf $rel): claudePath があればそれ、無ければ PATH の claude、どちらも無ければネイティブ版の場所か空" ($r1 -eq $fakeClaude -and $r2 -eq $fakeClaude -and ((-not $r3) -or $r3 -eq $native)) "r1=$r1 r2=$r2 r3=$r3"
+    }
+    $ks = [IO.File]::ReadAllText((Join-Path $kitDir14 'skills/auto-loop/scripts/kick-session.ps1'))
+    Check 'kick-session.ps1 もネイティブ版の場所を探す' ($ks -match [regex]::Escape(".local\bin\claude.exe")) ''
 }
 finally {
     $env:AUTO_LOOP_HOME = $null
