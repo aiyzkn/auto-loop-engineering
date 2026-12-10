@@ -43,10 +43,19 @@ $rows = foreach ($t in $tasks) {
     if ($t.chrome) { $flag = (@($flag, 'chrome') | Where-Object { $_ }) -join ',' }
     $ds = Get-DependencyState $t $allForDeps
     if ($ds.StartBlocked -and $t.status -in @('ready', 'draft')) { $flag = (@($flag, 'deps') | Where-Object { $_ }) -join ',' }
+    # 転記漏れ・読めない回答の行（未完了のタスクだけ本文を読む。20261210-answer-lint）
+    $qw = @()
+    if ($t.status -notin @('done', 'dropped', 'archived') -and $t.path) {
+        $body = Read-LoopText $t.path
+        $fmq = Get-FrontMatter $body
+        $qw = @(Get-QuestionWarnings $t.status $(if ($fmq.Contains('wait')) { [string]$fmq['wait'] } else { '' }) (Get-TaskQuestions ($body -split '\r?\n')))
+    }
+    if ($qw.Count) { $flag = (@($flag, 'question') | Where-Object { $_ }) -join ',' }
     [pscustomobject]@{
         project = $t.project; id = $t.id; status = $t.status; stage = $t.stage; priority = $t.priority; order = $t.order
         assignee = $t.assignee; claimedBy = $t.claimedBy; ageHours = $age; flag = $flag; title = $t.title
         created = $t.created; paused = $t.paused; keepSession = $t.keepSession; chrome = $t.chrome
+        questionWarnings = $qw
         depends = $t.depends; dependsBlocked = [bool]($ds.StartBlocked -and $t.status -in @('ready', 'draft')); dependsNote = (@($ds.Notes) + @($ds.Warnings)) -join ' / '
         sort = $(if ($order.ContainsKey($t.status)) { $order[$t.status] } else { 9 })
         prio = Get-PriorityRank $t.priority
@@ -102,6 +111,7 @@ if ($rows.Count -gt 0) {
     foreach ($r in $depRows) { Write-Output "依存待ち: $($r.id) — $($r.dependsNote)" }
     foreach ($r in @($rows | Where-Object { -not $_.dependsBlocked -and $_.dependsNote })) { Write-Output "依存の注意: $($r.id) — $($r.dependsNote)" }
     foreach ($c in $cycles) { Write-Output "依存の循環: $c（どれも着手できない。depends を直す）" }
+    foreach ($r in @($rows | Where-Object { @($_.questionWarnings).Count })) { foreach ($w in $r.questionWarnings) { Write-Output "質問の注意: $($r.id) — $w" } }
     if ($pausedRows.Count) { Write-Output "一時停止（paused）: $($pausedRows.Count) 件。着手・再開しない（利用者が paused を外すまで）" }
     $stale = @($rows | Where-Object { $_.flag -match 'stale' })
     if ($stale.Count) { Write-Output "stale: $($stale.Count) 件（印が $($cfg.leaseHours) 時間より古い。引き継ぎは利用者の指示を得てから）" }
