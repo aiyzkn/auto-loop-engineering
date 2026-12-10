@@ -119,7 +119,7 @@ pwsh -File ~/.claude/skills/auto-resume-global/scripts/install.ps1 -EnableWakeTi
 - 上限の記録のあとに Claude Code が差し込む `user` の記録（バックグラウンドのサブエージェントの通知 `<task-notification>`、`isMeta` の記録）は、利用者の入力とみなさない。見分けには記録の `origin.kind` / `promptSource` / `isMeta` を使う（内部形式。版が変わったら `Test-SyntheticUser` を実物の記録に合わせて直す）
 - `-EnableWakeTimers` はバッテリ駆動時の設定を変えない (ノート PC がバッテリで勝手に起きないように)
 - 上限で止まったらスリープする機能は、`StopFailure` フックの入力の `error` が `rate_limit` のときに動く。一時的な 429 でも `rate_limit` になるため、セッション記録の上限の記録 (`usage_limit_reached`) を最大 20 秒待って確かめる
-- 上限の手前の猶予の知らせ (`usageLimitNote: wrap_up` の `isMeta` の記録) で Claude が自分でターンを終えたときは、StopFailure が来ない。`auto-resume.ps1` の巡回が見つけてスリープの確認を出すので、スリープまで最大 10 分ほど遅れる。知らせの形は内部形式 (Claude Code 2.1.317 で確認)。版が変わったら `Get-WrapUpStop` を実物の記録に合わせて直す
+- 上限の手前の猶予の知らせ (`usageLimitNote: wrap_up` の `isMeta` の記録) で Claude が自分でターンを終えたときは、StopFailure が来ない。Stop フック (`sleep-on-limit.ps1`。`-EnableSleepOnLimit` で StopFailure と一緒に足す) が、ターンの終わりに記録の末尾 256 KB に知らせがあるときだけ `sleep-prompt.ps1 -WrapUpOnly` を起動し、すぐに確認を出す。取りこぼしは `auto-resume.ps1` の巡回が拾う (最大 10 分遅れ)。知らせの形は内部形式 (Claude Code 2.1.317 で確認)。版が変わったら `Get-WrapUpStop` を実物の記録に合わせて直す
 
 ## 7. 出典と経緯
 
@@ -167,7 +167,7 @@ pwsh -File ~/.claude/skills/auto-resume-global/scripts/install.ps1 -EnableWakeTi
 
 2026-11-14 には、インストール先のフォルダ（`~/.claude/auto-resume`）とタスク名（`ClaudeAutoResume`）を、スキル名に合わせて `~/.claude/auto-resume-global` と `ClaudeAutoResumeGlobal` に改めた。同じリポジトリにプロジェクト単位の別のスキル `auto-resume` があり、人が見たときに区別しにくかったためである。Mutex と型の名前もそろえた。前の版からは `install.ps1` を実行し直すだけで移行できる。
 
-2026-12-10 11:07 には、5 時間の上限の手前で猶予の知らせを受けた Claude が自分でターンを終え (`end_turn`)、上限のエラーも StopFailure も出なかったため、スリープも復帰タスクの登録もされなかった。11:18 に利用者が入力して初めて `usage_limit_reached` が書かれ、11:21 にスリープした。そこで、知らせのあと止まったセッションも上限で止まったものと同じに扱い、巡回で見つけたらスリープの確認を出すようにした。解除時刻は記録に無いので、auto-loop の使用率の控えから取る。`settings.json` のフック (Stop) を足す案もあったが、防御設定を変えずに済む巡回で拾う形にした (遅れは最大 10 分)。
+2026-12-10 11:07 には、5 時間の上限の手前で猶予の知らせを受けた Claude が自分でターンを終え (`end_turn`)、上限のエラーも StopFailure も出なかったため、スリープも復帰タスクの登録もされなかった。11:18 に利用者が入力して初めて `usage_limit_reached` が書かれ、11:21 にスリープした。そこで、知らせのあと止まったセッションも上限で止まったものと同じに扱い、巡回で見つけたらスリープの確認を出すようにした。解除時刻は記録に無いので、auto-loop の使用率の控えから取る。はじめは防御設定を変えずに済む巡回だけで拾った (#54。遅れは最大 10 分)。利用者の指示で、すぐに確認を出す Stop フックも足した (巡回は取りこぼしの受け皿として残す)。
 
 ## 8. 公開前チェック
 

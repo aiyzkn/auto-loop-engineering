@@ -80,5 +80,34 @@ Check '4A sleep-prompt: 知らせの止まり方を上限として扱う' ($o -n
 $o2 = & pwsh -NoProfile -STA -File (Join-Path $sd 'sleep-prompt.ps1') -TranscriptPath (Join-Path $root "proj\p1\$($ids.D).jsonl") -DryRun -Seconds 2 -WaitRecordSeconds 1 -SimulateClick cancel *>&1 | Out-String
 Check '4D sleep-prompt: 普通の終わりではスリープしない' ($o2 -match '利用上限の記録が無い') $o2
 '--- sleep-prompt A の出力 ---'; $o
+
+# 5. Stop フックから (-WrapUpOnly): 知らせのあと止まったときだけ確認を出す。それ以外・確認済みは何も書かない
+$sp = { param($sid) & pwsh -NoProfile -STA -File (Join-Path $sd 'sleep-prompt.ps1') -TranscriptPath (Join-Path $root "proj\p1\$sid.jsonl") -DryRun -WrapUpOnly -Seconds 2 -WaitRecordSeconds 1 -SimulateClick cancel *>&1 | Out-String }
+$o = & $sp $ids.A
+Check '5A -WrapUpOnly: 知らせのあと止まったものは確認を出す' ($o -match "猶予の知らせのあと止まった: $($ids.A) \(Stop フック\)") $o
+foreach ($k in 'B', 'D', 'F') { $o = & $sp $ids.$k; Check "5$k -WrapUpOnly: 対象でなければ何も書かない" ([string]::IsNullOrWhiteSpace($o)) $o }
+$wrapUuid = (Get-Content (Join-Path $root "proj\p1\$($ids.A).jsonl") | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.PSObject.Properties['usageLimitNote'] }).uuid
+New-Item -ItemType Directory (Join-Path $sd 'state') -Force | Out-Null
+@{ "$($ids.A)/$wrapUuid" = (Get-Date).ToString('o') } | ConvertTo-Json | Set-Content (Join-Path $sd 'state\wrapup-sleep.json') -Encoding utf8
+$o = & $sp $ids.A
+Check '5A 確認済み (wrapup-sleep.json) なら出さない' ([string]::IsNullOrWhiteSpace($o)) $o
+Remove-Item (Join-Path $sd 'state\wrapup-sleep.json')
+
+# 6. sleep-on-limit.ps1 (Stop フック): 記録に知らせが無ければ起動しない。あれば sleep-prompt.ps1 -WrapUpOnly を起動する
+#    (起動するシェルを、引数を書き出すだけの .cmd に差し替える。本物の確認・スリープはしない)
+$argsOut = Join-Path $root 'launched.txt'
+$rec = Join-Path $root 'record.cmd'
+[IO.File]::WriteAllText($rec, "@echo %* > `"$argsOut`"`r`n")
+$c = Get-Content (Join-Path $sd 'config.json') -Raw | ConvertFrom-Json; $c.shellPath = $rec; $c | ConvertTo-Json | Set-Content (Join-Path $sd 'config.json') -Encoding utf8
+$hookIn = { param($sid, $active) [ordered]@{ session_id = $sid; transcript_path = (Join-Path $root "proj\p1\$sid.jsonl"); hook_event_name = 'Stop'; stop_hook_active = [bool]$active } | ConvertTo-Json -Compress }
+$launched = { param($json) if (Test-Path $argsOut) { Remove-Item $argsOut }; $json | & pwsh -NoProfile -File (Join-Path $sd 'sleep-on-limit.ps1'); $t = (Get-Date).AddSeconds(5); while (-not (Test-Path $argsOut) -and (Get-Date) -lt $t) { Start-Sleep -Milliseconds 200 }; if (Test-Path $argsOut) { Get-Content $argsOut -Raw } else { $null } }
+$a = & $launched (& $hookIn $ids.A $false)
+Check '6A Stop: 知らせがあれば sleep-prompt.ps1 -WrapUpOnly を起動する' ($a -match 'sleep-prompt\.ps1' -and $a -match '-WrapUpOnly') "$a"
+$a = & $launched (& $hookIn $ids.D $false)
+Check '6D Stop: 知らせが無ければ起動しない' ($null -eq $a) "$a"
+$a = & $launched (& $hookIn $ids.A $true)
+Check '6A Stop: stop_hook_active なら起動しない' ($null -eq $a) "$a"
+$a = & $launched (([ordered]@{ session_id = $ids.A; transcript_path = (Join-Path $root "proj\p1\$($ids.A).jsonl"); hook_event_name = 'StopFailure'; error = 'rate_limit' }) | ConvertTo-Json -Compress)
+Check '6 StopFailure (rate_limit) は従来どおり起動する (-WrapUpOnly なし)' ($a -match 'sleep-prompt\.ps1' -and $a -notmatch 'WrapUpOnly') "$a"
 Remove-Item $root -Recurse -Force
 if ($script:fails) { "NG $($script:fails)"; exit 1 } else { 'ALL OK'; exit 0 }
