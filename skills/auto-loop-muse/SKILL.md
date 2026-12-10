@@ -28,7 +28,7 @@
 
 - ほかのエージェントのタスクの状態変更は行わない。
 
-- 指令リポジトリへの書き込みは原則として行わない。例外は、手が空いた時の定義を実行したとき、その定義の `最終実施:` の行だけを書き換えることである。それ以外の書き込みは行わない。実施の結果は会話と定期実行の報告で伝え、状態の更新は利用者またはほかのエージェントに任せる。
+- 指令リポジトリへの書き込みは行わない。手が空いた時の定義の最終実施はローカルファイル `~/workspace/goals/loop-control-cloud-muse/hidden_files/idle-last-run.json` に記録する。実施の結果は会話と定期実行の報告で伝え、状態の更新は利用者またはほかのエージェントに任せる。
 
 ## 読むもの
 
@@ -111,6 +111,8 @@
 ## Available connectors
 
 - [GitHub](/opt/hatch/connectors/github/CONNECTOR.md) for reading the control repository and reading and writing the work repositories through the official MCP server.
+
+- [Github Pat](~/workspace/custom-connectors/custom.github-pat/CONNECTOR.md) for creating proposal Issues in public repositories the token owner does not own, through a classic personal access token. The Muse GitHub App is not installed on those repositories, so it returns 403 there. Use the helper `~/workspace/custom-connectors/custom.github-pat/bin/gh_pat.py` for the Issue creation, never the GitHub connector.
 
 - Use `muse.connector_search` to find other connectors and `muse.skill_search` to find related skills.
 
