@@ -4,6 +4,9 @@
 .DESCRIPTION
   ~/.claude/projects/*/*.jsonl (全プロジェクトのセッション記録) を調べ、最後の会話の記録が
   利用上限の記録 (Test-LimitRecord。apiError = usage_limit_reached など) になっているセッションを「上限で停止中」とみなす。
+  上限の手前の猶予の知らせ (usageLimitNote = wrap_up) を受けて Claude が自分でターンを終えたセッション (Get-WrapUpStop) も同じに扱い、
+  解除時刻は使用率の控え (auto-loop の statusline-usage.ps1 が書く usage.json) から取る。これには StopFailure が来ないので、
+  sleepOnLimit が true なら、巡回で見つけたときにスリープの確認 (sleep-prompt.ps1) を出す
   - まだ解除前なら、解除時刻 + 余裕 にスリープから復帰して実行するタスク (ClaudeAutoResumeGlobal-Wake) を登録する
   - 解除時刻 + 余裕 を過ぎていれば、config.json の action に従う
       resume (既定): 新しいターミナルのウィンドウで claude --resume <id> --fork-session を起動する
@@ -205,6 +208,97 @@ try {
         return [pscustomobject]@{ Lines = $lines; Text = $text; FromStart = ($start -eq 0) }
     }
 
+    # 上限の手前で Claude が自分で止めたか (猶予の知らせ。auto-resume.ps1 と sleep-prompt.ps1 で同じ判定)。
+    # Claude Code は上限に近づくと、usageLimitNote が wrap_up の meta 記録 ([Usage limit reached; a short grace allowance remains …]) を差し込み、
+    # Claude はそれを読んでターンを終える (end_turn)。このとき上限のエラー (usage_limit_reached) も StopFailure も出ないので、
+    # Test-LimitRecord では見つからず、スリープも復帰タスクも動かない (2026-12-10 に実物で確認。Claude Code 2.1.317)。
+    # 最後の会話が end_turn の応答で、その後に利用者の入力が無く、それより前 (最後の利用者の入力より後) に wrap_up の記録があれば、
+    # 上限で止まったとみなし、上限の記録の形 (apiError・apiErrorParams.rate_limit_info) に直して返す (wrapUp = $true)。
+    # 解除時刻は記録に無いので、使用率の控え (Get-UsageReset) から取る。取れなければ解除時刻を付けない (呼び出し側が fallbackWaitMinutes で試す。
+    # まだ上限なら、再開したセッションが本物の上限の記録を書き、次からはその解除時刻を使う)
+    function ConvertTo-WrapUpOffset($Value) {
+        if ($null -eq $Value -or $Value -eq '') { return $null }
+        # PowerShell 7 の ConvertFrom-Json は ISO の時刻を [datetime] に変える。5.1 は文字列のまま
+        if ($Value -is [datetime]) { return [DateTimeOffset]$Value }
+        try { return [DateTimeOffset]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture) } catch { return $null }
+    }
+
+    # 使用率の控え (config.json の usageSnapshotPath。既定は auto-loop の statusline-usage.ps1 が書く ~/.claude/auto-loop/state/usage.json) から、
+    # 止まった時刻に上限に近かった窓 (使用率が wrapUpUsagePercent 以上。既定 90) の解除時刻を返す。両方なら遅いほう。
+    # 控えが無い・止まった時刻より 30 分以上古い・どの窓も近くない なら $null
+    function Get-UsageReset($Config, [DateTimeOffset]$StopAt) {
+        $path = if ($Config -and $Config.PSObject.Properties['usageSnapshotPath'] -and $Config.usageSnapshotPath) { [Environment]::ExpandEnvironmentVariables([string]$Config.usageSnapshotPath) }
+        else { Join-Path $env:USERPROFILE '.claude\auto-loop\state\usage.json' }
+        $min = if ($Config -and $Config.PSObject.Properties['wrapUpUsagePercent'] -and $Config.wrapUpUsagePercent) { [double]$Config.wrapUpUsagePercent } else { 90 }
+        if (-not (Test-Path -LiteralPath $path)) { return $null }
+        try { $u = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $null }
+        $cap = if ($u.PSObject.Properties['capturedAt']) { ConvertTo-WrapUpOffset $u.capturedAt } else { $null }
+        if (-not $cap -or $cap -lt $StopAt.AddMinutes(-30)) { return $null }
+        $best = $null
+        foreach ($w in @(@{ Name = 'fiveHour'; Type = 'five_hour' }, @{ Name = 'sevenDay'; Type = 'seven_day' })) {
+            if (-not $u.PSObject.Properties[$w.Name]) { continue }
+            $x = $u.($w.Name)
+            if (-not $x -or -not $x.PSObject.Properties['usedPercentage'] -or [double]$x.usedPercentage -lt $min) { continue }
+            $at = if ($x.PSObject.Properties['resetsAt']) { ConvertTo-WrapUpOffset $x.resetsAt } else { $null }
+            if (-not $at -or $at -le $StopAt) { continue }
+            if (-not $best -or $at -gt $best.At) { $best = @{ At = $at; Type = $w.Type } }
+        }
+        if (-not $best) { return $null }
+        return @{ resetsAt = $best.At.ToUnixTimeSeconds(); type = $best.Type }
+    }
+
+    function Get-WrapUpStop([string]$Path, $Config) {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $lines = (Read-SessionTail $Path 4MB).Lines
+        $lastAsst = $null
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $line = $lines[$i]
+            if (-not $line.StartsWith('{"parentUuid"')) { continue }   # 会話の記録だけ
+            try { $r = $line | ConvertFrom-Json } catch { continue }
+            if ($r.type -ne 'user' -and $r.type -ne 'assistant') { continue }
+            if ($r.PSObject.Properties['isSidechain'] -and $r.isSidechain) { continue }
+            if ($r.type -eq 'assistant') {
+                if (-not $lastAsst) {
+                    $stop = if ($r.message -and $r.message.PSObject.Properties['stop_reason']) { $r.message.stop_reason } else { $null }
+                    if ($stop -ne 'end_turn') { return $null }   # ターンの途中・上限のエラーなど: 対象外 (上限のエラーは Test-LimitRecord が見る)
+                    $lastAsst = $r
+                }
+                continue
+            }
+            if ($r.PSObject.Properties['usageLimitNote'] -and $r.usageLimitNote -eq 'wrap_up') {
+                if (-not $lastAsst) { return $null }   # 知らせのあと、まだ応答を終えていない
+                $stopAt = ConvertTo-WrapUpOffset $lastAsst.timestamp
+                if (-not $stopAt) { return $null }
+                # 古い止まり方 (導入より前・利用者が放っておいたもの) は対象にしない。既定 12 時間 (5 時間の窓は必ずこの間に解除される)
+                $maxAge = if ($Config -and $Config.PSObject.Properties['wrapUpMaxAgeHours'] -and $Config.wrapUpMaxAgeHours) { [double]$Config.wrapUpMaxAgeHours } else { 12 }
+                if ($stopAt -lt [DateTimeOffset]::Now.AddHours(-$maxAge)) { return $null }
+                $reset = Get-UsageReset $Config $stopAt
+                $info = [ordered]@{ rateLimitType = 'wrap_up' }
+                if ($reset) { $info = [ordered]@{ resetsAt = $reset.resetsAt; rateLimitType = ('{0} (wrap_up)' -f $reset.type) } }
+                $rec = [ordered]@{
+                    type = 'assistant'; sessionId = $r.sessionId; uuid = $r.uuid; timestamp = $lastAsst.timestamp
+                    apiError = 'usage_limit_reached'; wrapUp = $true
+                    apiErrorParams = [pscustomobject]@{ rate_limit_info = [pscustomobject]$info }
+                }
+                if ($r.PSObject.Properties['entrypoint']) { $rec.entrypoint = $r.entrypoint }
+                if ($lastAsst.PSObject.Properties['slug']) { $rec.slug = $lastAsst.slug }
+                return [pscustomobject]$rec
+            }
+            # ツールの結果は利用者の入力ではない (知らせのあとに作業を少し続けたとき)
+            $content = if ($r.message) { $r.message.content } else { $null }
+            $toolResult = $false
+            if ($content -is [array]) { foreach ($c in $content) { if ($c -and $c.PSObject.Properties['type'] -and $c.type -eq 'tool_result') { $toolResult = $true } } }
+            if ($toolResult) { continue }
+            # Claude Code が差し込む記録 (isMeta・通知など。Test-SyntheticUser と同じ判定) も飛ばす
+            if ($r.PSObject.Properties['isMeta'] -and $r.isMeta) { continue }
+            if ($r.PSObject.Properties['origin'] -and $r.origin -and $r.origin.PSObject.Properties['kind'] -and $r.origin.kind -ne 'human') { continue }
+            if ($r.PSObject.Properties['promptSource'] -and $r.promptSource -eq 'system') { continue }
+            if ($content -is [string] -and $content -match '^\s*<(task-notification|system-reminder)>') { continue }
+            return $null   # 利用者の入力がある (知らせが無い、または知らせのあとに利用者が続けた)
+        }
+        return $null
+    }
+
     # セッション記録の末尾から、最後の会話の記録 (user / assistant。サブエージェントを除く) を返す
     # -SkipSynthetic: 利用者の入力ではない user の記録 (サブエージェントの通知など) を飛ばす
     # まず末尾 4 MB。その中に会話の記録が無く (通知や巨大な記録だけで埋まっている)、記録がもっと大きければ、32 MB で 1 回だけ読み直す
@@ -289,6 +383,36 @@ try {
         [IO.File]::WriteAllText($HandledFile, ($keep | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
     }
 
+    # 猶予の知らせで止まったセッション (Get-WrapUpStop) には StopFailure が来ず、sleep-on-limit.ps1 が動かない。
+    # 巡回で見つけたときに、スリープの確認 (sleep-prompt.ps1) を出す (config.json の sleepOnLimit が true のとき)。
+    # 1 つの止まり方に 1 回だけ (state/wrapup-sleep.json)。止まってから 30 分を過ぎたもの (利用者が PC を使っている・もう判断した) には出さない
+    $WrapUpSleepFile = Join-Path $StateDir 'wrapup-sleep.json'
+    function Request-WrapUpSleep([string]$Path, [string]$Key, $Record) {
+        if (-not ($cfg.PSObject.Properties['sleepOnLimit'] -and $cfg.sleepOnLimit)) { return }
+        $stopAt = ([datetime]$Record.timestamp).ToLocalTime()
+        if (((Get-Date) - $stopAt).TotalMinutes -gt 30) { return }
+        $offered = @{}
+        if (Test-Path -LiteralPath $WrapUpSleepFile) {
+            try { ([IO.File]::ReadAllText($WrapUpSleepFile) | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $offered[$_.Name] = [string]$_.Value } } catch { }
+        }
+        if ($offered.ContainsKey($Key)) { return }
+        $sid = [string]$Record.sessionId
+        if ($DryRun) { Write-Log ("(DryRun) スリープの確認を出す {0} : 猶予の知らせのあと {1} に止まった" -f $sid, $stopAt.ToString('MM/dd HH:mm:ss')); return }
+        if ($NoTask) { Write-Log ("NoTask: スリープの確認は出さない {0} (猶予の知らせのあと {1} に止まった)" -f $sid, $stopAt.ToString('MM/dd HH:mm:ss')) }
+        else {
+            $shell = if ($cfg.shellPath -and (Test-Path -LiteralPath $cfg.shellPath)) { $cfg.shellPath } else { 'powershell.exe' }
+            $q = { param($v) if ($v -match '[\s"]') { '"' + ($v -replace '"', '\"') + '"' } else { $v } }
+            $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', (Join-Path $Root 'sleep-prompt.ps1'), '-TranscriptPath', $Path) | ForEach-Object { & $q $_ }
+            Start-Process -FilePath $shell -ArgumentList $argList -WindowStyle Hidden
+            Write-Log ("スリープの確認を出す {0} : 猶予の知らせのあと {1} に止まった (StopFailure が来ないため)" -f $sid, $stopAt.ToString('MM/dd HH:mm:ss'))
+        }
+        $since = (Get-Date).AddDays(-14)
+        $keep = [ordered]@{}
+        foreach ($k in $offered.Keys) { try { if ([datetime]$offered[$k] -ge $since) { $keep[$k] = $offered[$k] } } catch { } }
+        $keep[$Key] = (Get-Date).ToString('o')
+        try { [IO.File]::WriteAllText($WrapUpSleepFile, ($keep | ConvertTo-Json), (New-Object Text.UTF8Encoding $false)) } catch { Write-Log "wrapup-sleep.json を書けない: $($_.Exception.Message)" }
+    }
+
     function Find-SessionFile([string]$Sid) {
         Get-ChildItem -Path $ProjectsDir -Directory -ErrorAction SilentlyContinue |
             ForEach-Object { Join-Path $_.FullName "$Sid.jsonl" } |
@@ -366,6 +490,11 @@ try {
         foreach ($f in $files) {
             # 上限の記録のあとにサブエージェントの通知が付いていても、利用者の入力とはみなさない
             $last = Get-LastTurn $f.FullName -SkipSynthetic
+            if (-not (Test-LimitRecord $last) -and $last -and $last.type -eq 'assistant') {
+                # 上限の手前で Claude が自分で止めた (猶予の知らせ。Get-WrapUpStop)。上限で止まったものと同じに扱う
+                $wu = Get-WrapUpStop $f.FullName $cfg
+                if ($wu) { $last = $wu }
+            }
             if (-not (Test-LimitRecord $last)) {
                 if ($last -and $last.PSObject.Properties['sessionId'] -and $prevWaiting.ContainsKey([string]$last.sessionId)) {
                     $notLimited[[string]$last.sessionId] = if ($last.PSObject.Properties['timestamp']) { ([datetime]$last.timestamp).ToLocalTime().ToString('MM/dd HH:mm:ss') } else { '?' }
@@ -422,6 +551,7 @@ try {
 
             if ($now -lt $due) {
                 $waitCount++
+                if ($last.PSObject.Properties['wrapUp'] -and $last.wrapUp) { Request-WrapUpSleep $f.FullName $key $last }
                 $waiting[$sid] = $due.ToString('o')
                 if ($DryRun) { Write-Log ("待機 {0} ({1}) {2} の上限 → {3} に再開予定 [{4}]" -f $sid, $title, $kind, $due.ToString('MM/dd HH:mm'), $cwd) }
                 if (($due - $now).TotalSeconds -le 90) {
