@@ -547,7 +547,10 @@ function ConvertTo-LocalTime {
 # セッションが「手を動かしているか」を、最後の会話の記録から判定する（kick.ps1 の 1 台 1 セッションの数え方。依頼 20261119-autoresume-fix-idle-dashboard）。
 #   empty         会話の記録が無い（起動したが何も指示されていない）
 #   limit         最後が利用上限の記録（解除待ち。kick.ps1 は復帰タスクで別に見る）
-#   waiting-input 最後が assistant の応答で、ツールの呼び出しが無い（利用者の入力待ち）
+#   waiting-input 最後が assistant の応答で、ツールの呼び出しが無い（利用者の入力待ち）。
+#                 ただし、終わりの通知がまだ届いていないバックグラウンドのタスク（Bash の run_in_background・自動でバックグラウンドに
+#                 回ったコマンド・バックグラウンドのサブエージェント）があれば、その終わりを待っている（通知で自動で続く）ので working
+#                 （BackgroundTasks にその数。PendingTool も true にして、longToolMinutes まで待つ。依頼 20261205-loopkit-busy-bg-task）
 #   working       最後が user の入力・ツールの結果、またはツールを呼び出し中で、BusyMinutes 分の内に記録（サブエージェントの記録を含む）が書かれた
 #   stale         working の形だが、BusyMinutes 分より長く書かれていない（権限の確認待ち・異常終了など。長いツールの実行もここに入りうる）
 # 利用者の入力ではない user の記録（サブエージェントの通知・isMeta など）と、サブエージェント側の記録（isSidechain）は飛ばす。
@@ -593,12 +596,61 @@ function Get-SessionActivity {
         $pending = $tool.Count -gt 0
         break
     }
+    $bgCount = 0
+    if ($state -eq 'waiting-input') {
+        $bg = @(Get-PendingBackgroundTasks $lines)
+        # セッションのプロセスが終わっていれば、バックグラウンドのタスクも一緒に終わっている（通知は次に開いたときに stopped で届く）
+        if ($bg.Count -gt 0 -and (Test-ClaudeSessionRunning -SessionId $item.BaseName -SessionsDir (Join-Path (Split-Path (Split-Path $item.DirectoryName)) 'sessions'))) {
+            $state = 'working'; $pending = $true; $bgCount = $bg.Count
+        }
+    }
     $lastWrite = if ($stamp) { $stamp } else { $item.LastWriteTime }
     if ($subWrite -and $subWrite -gt $lastWrite) { $lastWrite = $subWrite }
     # ツールの実行中は LongToolMinutes まで待つ（試験などの長い実行を、止まっているとみなさない。権限の確認待ちもここに入る）
     $limitMin = if ($pending -and $LongToolMinutes -gt $BusyMinutes) { $LongToolMinutes } else { $BusyMinutes }
     if ($state -eq 'working' -and ((Get-Date) - $lastWrite).TotalMinutes -gt $limitMin) { $state = 'stale' }
-    return [pscustomobject]@{ State = $state; LastWrite = $lastWrite; Path = $Path; PendingTool = $pending }
+    return [pscustomobject]@{ State = $state; LastWrite = $lastWrite; Path = $Path; PendingTool = $pending; BackgroundTasks = $bgCount }
+}
+
+# セッションの Claude Code のプロセスが動いているか。Claude Code は動いている間 ~/.claude/sessions/<pid>.json（pid・sessionId）を置く
+# （2.1.x。2026-12-10 に実物で確かめた）。その置き場所が無い（古い版・試験）ときは、確かめられないので動いているとみなす
+function Test-ClaudeSessionRunning {
+    param([string]$SessionId, [string]$SessionsDir)
+    if (-not $SessionsDir -or -not (Test-Path -LiteralPath $SessionsDir)) { return $true }
+    foreach ($f in @(Get-ChildItem -LiteralPath $SessionsDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        try { $j = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { continue }
+        if (-not ($j.PSObject.Properties['sessionId'] -and [string]$j.sessionId -eq $SessionId)) { continue }
+        $procId = if ($j.PSObject.Properties['pid']) { [int]$j.pid } else { 0 }
+        $p = if ($procId -gt 0) { Get-Process -Id $procId -ErrorAction SilentlyContinue } else { $null }
+        $exited = $false; if ($p) { try { $exited = $p.HasExited } catch { } }
+        if ($p -and -not $exited) { return $true }
+    }
+    return $false
+}
+
+# セッションの記録（行の配列）から、起動したが終わりの通知がまだ届いていないバックグラウンドのタスクの ID を返す。
+#   起動: ツールの結果（user の記録）の toolUseResult.backgroundTaskId（Bash の run_in_background・自動でバックグラウンドに回ったコマンド）、
+#         または toolUseResult.isAsync と agentId（バックグラウンドのサブエージェント）
+#   終わり: <task-notification> の <task-id>（user の記録・queued_command の添付・queue-operation のどれでもよい。状態 completed・failed・stopped など）
+# 記録の形は Claude Code の内部形式（2.1.x。2026-12-10 に実物で確かめた）。読んだ末尾より前に起動したものは見ない
+function Get-PendingBackgroundTasks {
+    param([string[]]$Lines)
+    $launched = [ordered]@{}
+    $done = @{}
+    foreach ($l in $Lines) {
+        if ($l.Contains('<task-id>')) {
+            foreach ($m in [regex]::Matches($l, '<task-id>([^<\\]+)</task-id>')) { $done[$m.Groups[1].Value] = $true }
+        }
+        if (-not $l.Contains('"toolUseResult"')) { continue }
+        if (-not ($l.Contains('"backgroundTaskId"') -or $l.Contains('"isAsync":true'))) { continue }
+        try { $r = $l.TrimEnd("`r") | ConvertFrom-Json } catch { continue }
+        if ($r.PSObject.Properties['isSidechain'] -and $r.isSidechain) { continue }
+        $t = if ($r.PSObject.Properties['toolUseResult']) { $r.toolUseResult } else { $null }
+        if (-not $t -or $t -is [string]) { continue }
+        if ($t.PSObject.Properties['backgroundTaskId'] -and $t.backgroundTaskId) { $launched[[string]$t.backgroundTaskId] = $true }
+        elseif ($t.PSObject.Properties['isAsync'] -and $t.isAsync -and $t.PSObject.Properties['agentId'] -and $t.agentId) { $launched[[string]$t.agentId] = $true }
+    }
+    return @($launched.Keys | Where-Object { -not $done.ContainsKey($_) })
 }
 
 # この PC で「手を動かしている」セッションを数える。BusyMinutes 分の内に書かれた記録（本体かサブエージェント）だけを読む。
@@ -1381,7 +1433,7 @@ function Get-CurrentSession {
 # 印のセッションが「生きて手を動かしている」か。戻り値の Live が true なら、ほかのセッションは担当を続けられない。
 #   プロセスが終わっている（pid が無い・開始時刻が違う = 番号の使い回し）→ 手放した
 #   記録の状態（Get-SessionActivity）が limit（上限の解除待ち）・waiting-input（入力待ち）・empty → 手放した
-#   working・stale（長いツールの実行・権限の確認待ちもありうる）→ 生きている
+#   working・stale（長いツールの実行・権限の確認待ち・バックグラウンドのタスクの終わり待ちもありうる）→ 生きている
 #   記録が見つからない（プロセスは生きている）→ 確かめられないので、生きているとみなす（二重に進めるより安全）
 #   KeepSession（タスクに keep_session）: プロセスが動いていれば、上限の解除待ち・入力待ちでも生きているとみなす（そのセッションを保つ）
 function Test-SessionLive {
@@ -1582,7 +1634,7 @@ function Get-CloseDecision {
         [datetime]$WatchStartedAt, [datetime]$Now = (Get-Date))
     $kick = Get-KickConfig $Config
     $main = if (@($TranscriptPaths).Count) { [string]@($TranscriptPaths)[0] } else { '' }
-    $state = 'empty'; $lastWrite = $WatchStartedAt; $pending = $false
+    $state = 'empty'; $lastWrite = $WatchStartedAt; $pending = $false; $a = $null
     if ($main -and (Test-Path -LiteralPath $main)) {
         $a = Get-SessionActivity -Path $main -BusyMinutes ([double]$kick.busyMinutes) -LongToolMinutes ([double]$kick.longToolMinutes)
         $state = $a.State; if ($a.LastWrite) { $lastWrite = $a.LastWrite }
@@ -1602,6 +1654,7 @@ function Get-CloseDecision {
     if (@($ks).Count) { return (& $r $false "keep-session（keep_session のタスク: $((@($ks) | ForEach-Object { "$($_.id)=$($_.status)" }) -join ' ')。状態 $state）") }
     # ツールの実行中（試験などの長い実行）は、longToolMinutes までは「書かれない」で終わらせない
     if ($pending -and [double]$kick.longToolMinutes -gt 0 -and $quiet -lt [double]$kick.longToolMinutes) {
+        if ($a -and $a.BackgroundTasks -gt 0) { return (& $r $false ('background-running（バックグラウンドのタスク {0} 件の終わりを待っている {1:0} 分。longToolMinutes = {2}）' -f $a.BackgroundTasks, $quiet, $kick.longToolMinutes)) }
         return (& $r $false ('tool-running（ツールの実行中 {0:0} 分。longToolMinutes = {1}）' -f $quiet, $kick.longToolMinutes))
     }
     if ($Source -eq 'kick' -and [double]$kick.idleCloseMinutes -gt 0 -and $idle -ge [double]$kick.idleCloseMinutes) {
