@@ -263,7 +263,12 @@ try {
     Write-Log ("スリープする ({0}: {1}、解除 {2}、復帰タスク {3}){4}" -f $script:result, $kind, $resetText, $wakeText, $note)
     if (-not $DryRun) {
         # Suspend (スリープ)。第 3 引数 false でスリープ解除のイベント (復帰タスク) を有効のままにする
-        [void][System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)
+        # 戻り値が false なら、Windows がスリープを断った (ドライバー・電源の要求など)。理由が分かるよう記録する
+        $ok = [System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)
+        if (-not $ok) {
+            $req = (powercfg /requests 2>&1 | Out-String).Trim() -replace '\s*\r?\n\s*', ' / '
+            Write-Log ("スリープできなかった (SetSuspendState が false。Win32 エラー {0})。powercfg /requests: {1}" -f [Runtime.InteropServices.Marshal]::GetLastWin32Error(), $req)
+        }
     }
 }
 catch {
