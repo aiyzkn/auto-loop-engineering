@@ -1087,8 +1087,12 @@ function Resolve-WeeklyReset {
 
 # PC の状況を、指令リポジトリの state/pcs/<agentId>.json に書く（ダッシュボードが読む）。
 # 中身（updatedAt を除く）が前と同じで、前に書いてから EveryMinutes 分たっていなければ、何もしない。
+# ほかの書き手（kick-poll.ps1 の Update-PcSleep・Update-PcRunning、前回の kick.ps1 の即時実行の結果）のキーは、$Status に無ければ既存のファイルから引き継ぐ（$script:PcStatusCarryKeys）。
+#   引き継がないと、書き直すたびに lastSleep が消え、次の見回りが同じスリープを書き直して、そのときの usage を usageBefore に写してしまう（20261210-sleep-usage-before）
 # このファイルだけをコミットし（ほかのセッションの書きかけを巻き込まない）、作業ツリーにほかの変更が無いときだけ push する。
 # 認証情報・パス・セッションの中身は書かない。戻り値: 'written-pushed' / 'written-local' / 'unchanged' / 'off' / 'failed: …'
+$script:PcStatusCarryKeys = @('lastSleep', 'running', 'lastRequest')
+
 function Write-PcStatus {
     param($Config, [hashtable]$Status, [double]$EveryMinutes = 60)
     if ($EveryMinutes -le 0) { return 'off' }
@@ -1100,6 +1104,20 @@ function Write-PcStatus {
     $now = Get-NowIso
     $body = [ordered]@{ agentId = $id; pc = [Environment]::MachineName; updatedAt = $now }
     foreach ($k in ($Status.Keys | Sort-Object)) { $body[$k] = $Status[$k] }
+    # 書く中身は JObject で組む（引き継ぐ値の時刻の文字列を、PowerShell の日付に変えずにそのまま写すため）
+    $doc = Read-JsonKeepText (([pscustomobject]$body) | ConvertTo-Json -Depth 5)
+    if (Test-Path -LiteralPath $file) {
+        try {
+            $prev = Read-JsonKeepText ([IO.File]::ReadAllText($file, $script:Utf8NoBom))
+            if ($prev -is [Newtonsoft.Json.Linq.JObject]) {
+                foreach ($k in $script:PcStatusCarryKeys) {
+                    if (-not $Status.ContainsKey($k) -and $null -ne $prev[$k]) { $doc[$k] = $prev[$k].DeepClone() }
+                }
+            }
+        }
+        catch { }
+    }
+    $text = $doc.ToString([Newtonsoft.Json.Formatting]::Indented) -replace "`r`n", "`n"
     # 比べるときはキーを並べ替える（PowerShell 7.1 の ConvertFrom-Json -AsHashtable は順序を保たない）
     $canon = $null
     $canon = {
@@ -1117,7 +1135,7 @@ function Write-PcStatus {
         try {
             $old = [IO.File]::ReadAllText($file, $script:Utf8NoBom) | ConvertFrom-Json -AsHashtable
             $prevAt = [datetimeoffset]::Parse([string]$old['updatedAt'])
-            $newH = ([pscustomobject]$body | ConvertTo-Json -Depth 5) | ConvertFrom-Json -AsHashtable   # 型をそろえる（JSON を往復）
+            $newH = $text | ConvertFrom-Json -AsHashtable   # 型をそろえる（JSON を往復）
             $same = (((& $canon $old) | ConvertTo-Json -Depth 6 -Compress) -eq ((& $canon $newH) | ConvertTo-Json -Depth 6 -Compress))
         }
         catch { }
@@ -1125,7 +1143,7 @@ function Write-PcStatus {
     if ($same -and $prevAt -and ([datetimeoffset]::Now - $prevAt).TotalMinutes -lt $EveryMinutes) { return 'unchanged' }
     try {
         New-Item -ItemType Directory -Force (Split-Path -Parent $file) | Out-Null
-        Write-LoopText $file ((([pscustomobject]$body) | ConvertTo-Json -Depth 5) + "`n")
+        Write-LoopText $file ($text + "`n")
         Invoke-Git $repo @('add', '--', $rel) | Out-Null
         $c = Invoke-Git $repo @('commit', '-m', "[$id] pc-status", '--', $rel)
         if ($c.Code -ne 0) { return "failed: commit $($c.Text.Trim())" }
@@ -2083,8 +2101,22 @@ function Get-LastSleepRecord {
     }
 }
 
+# 利用率（usage。JToken かハッシュ）が、スリープに入った時刻（ISO）より前に取ったものか。capturedAt が無い・読めないときは $false
+function Test-UsageBeforeSleep {
+    param($Usage, [string]$SleptAt)
+    if ($null -eq $Usage) { return $false }
+    $cap = [string]$Usage['capturedAt']
+    if (-not $cap -or -not $SleptAt) { return $false }
+    try {
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        return ([datetimeoffset]::Parse($cap, $inv) -lt [datetimeoffset]::Parse($SleptAt, $inv))
+    }
+    catch { return $false }
+}
+
 # 直近のスリープ（Get-LastSleepRecord）を、PC の状況（state/pcs/<agentId>.json）の lastSleep に書く。kick-poll.ps1 が見回りのたびに呼ぶ。
 # 入った時刻が前と同じなら書かない。usageBefore に、書く前の usage（スリープ前に見回りが載せた値）を写す。kick-poll.ps1 は Update-PcUsage より先に呼ぶ。
+# usage の capturedAt が入った時刻より前のときだけ写す（後・無い・読めないときは写さない。起きた後の値を「直前の利用率」にしない。Test-UsageBeforeSleep）
 # 戻り値: [pscustomobject]@{ Result = 'written-pushed' / 'written-local…' / 'unchanged' / 'no-record' / 'no-status' / 'changed（書かない）' / 'failed: …'; Record = 書いた lastSleep }
 function Update-PcSleep {
     param($Config, $Record = (Get-LastSleepRecord), [switch]$NoWrite)
@@ -2105,7 +2137,7 @@ function Update-PcSleep {
     # 書く前の usage（スリープ前の見回りが載せた値）。ログ用の短い形も添える
     # if を式にすると JObject が中身に展開されるので、代入で受ける
     $before = $null
-    if ($doc['usage'] -is [Newtonsoft.Json.Linq.JObject]) { $before = $doc['usage'].DeepClone() }
+    if ($doc['usage'] -is [Newtonsoft.Json.Linq.JObject] -and (Test-UsageBeforeSleep $doc['usage'] ([string]$Record.sleptAt))) { $before = $doc['usage'].DeepClone() }
     if ($before) {
         $parts = foreach ($pair in @(@('fiveHour', '5 時間'), @('sevenDay', '週'))) {
             $win = $before[$pair[0]]

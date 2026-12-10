@@ -855,7 +855,8 @@ try {
     # 直近のスリープを PC の状況の lastSleep に書く（20261205-loopkit-check-sleep-timing。イベント ログの代わりに記録を渡す）
     $env:AUTO_LOOP_HOME = Join-Path $root 'home-a'
     $cfgS = Get-LoopConfig
-    $recS = [ordered]@{ sleptAt = (& $isoNow -5); wokeAt = (& $isoNow -0.5); hours = 4.5; reason = 'system-idle'; wake = 'user'; wakeTask = '' }
+    # 見回りが載せた usage の capturedAt は今から 0.2 時間後なので、入った時刻をその後にする（usageBefore に写す例）
+    $recS = [ordered]@{ sleptAt = (& $isoNow 0.3); wokeAt = (& $isoNow 0.5); hours = 0.2; reason = 'system-idle'; wake = 'user'; wakeTask = '' }
     $s1 = Update-PcSleep $cfgS -Record $recS
     $pcSRaw = Get-Content $pcFile -Raw; $pcS = $pcSRaw | ConvertFrom-Json
     Check 'スリープの記録: lastSleep に書いて push する（直前の利用率を usageBefore に写す。時刻は ISO）' ($s1.Result -eq 'written-pushed' -and $pcS.lastSleep.reason -eq 'system-idle' -and [double]$pcS.lastSleep.usageBefore.fiveHour.usedPercentage -eq 70 -and $pcSRaw -notmatch '"(sleptAt|wokeAt)": "\d{1,2}/' -and (Gx $a @('log', '-1', '--format=%s')).Text.Trim() -eq '[pc-a-claude] pc-sleep' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($s1.Result)`n$pcSRaw"
@@ -864,6 +865,23 @@ try {
     Check 'スリープの記録: 入った時刻が同じなら書かない' ($s2.Result -eq 'unchanged' -and (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim() -eq $cntS) $s2.Result
     $lineS = Format-SleepRecord $s1.Record
     Check 'スリープの記録: ログの 1 行に理由・復帰・直前の利用率を書く' ($lineS -match 'System Idle' -and $lineS -match '利用者の操作' -and $lineS -match '直前の利用率: 5 時間 70%') $lineS
+    # kick.ps1 が状況を書き直しても、lastSleep・lastRequest は消えない（消えると、次の見回りが同じスリープを書き直し、そのときの usage を usageBefore に写す。20261210-sleep-usage-before）
+    $lrS = [ordered]@{ requestedAt = (& $isoNow -1); by = 'dashboard:test'; task = ''; handledAt = (& $isoNow -1); result = 'test'; kept = $false }
+    $wS1 = Write-PcStatus -Config $cfgS -Status @{ decision = 'skip'; reason = 'test-1'; lastRequest = $lrS } -EveryMinutes 60
+    $wS2 = Write-PcStatus -Config $cfgS -Status @{ decision = 'skip'; reason = 'test-2' } -EveryMinutes 60
+    $pcWRaw = Get-Content $pcFile -Raw; $pcW = $pcWRaw | ConvertFrom-Json
+    Check 'PC の状況: kick.ps1 が書き直しても、lastSleep（usageBefore も）・running・前回の lastRequest を引き継ぐ（時刻は ISO のまま）' ($wS1 -like 'written*' -and $wS2 -like 'written*' -and $pcW.reason -eq 'test-2' -and $pcWRaw.Contains('"sleptAt": "' + $recS.sleptAt + '"') -and [double]$pcW.lastSleep.usageBefore.fiveHour.usedPercentage -eq 70 -and $pcW.lastRequest.result -eq 'test' -and $pcW.PSObject.Properties['running'] -and $pcWRaw -notmatch '"(sleptAt|wokeAt|capturedAt|resetsAt|requestedAt|handledAt|updatedAt)": "\d{1,2}/' -and $pcWRaw -notmatch "`r") "$wS1 / $wS2`n$pcWRaw"
+    $cntW = (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim()
+    $s3 = Update-PcSleep $cfgS -Record $recS
+    Check 'PC の状況: 書き直した後も、同じスリープは書き直さない（コミットが増えない）' ($s3.Result -eq 'unchanged' -and (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim() -eq $cntW) $s3.Result
+    $wS3 = Write-PcStatus -Config $cfgS -Status @{ decision = 'skip'; reason = 'test-2' } -EveryMinutes 60
+    Check 'PC の状況: 引き継いだ中身が同じなら書かない' ($wS3 -eq 'unchanged') $wS3
+    # usageBefore は、usage を取った時刻が入った時刻より前のときだけ写す（起きた後の値を「直前の利用率」にしない）
+    $recLate = [ordered]@{ sleptAt = (& $isoNow -5); wokeAt = (& $isoNow -0.5); hours = 4.5; reason = 'system-idle'; wake = 'user'; wakeTask = '' }
+    $s4 = Update-PcSleep $cfgS -Record $recLate
+    $pcL = Get-Content $pcFile -Raw | ConvertFrom-Json
+    Check 'スリープの記録: usage が入った時刻より後に取ったものなら、usageBefore を写さない' ($s4.Result -like 'written*' -and (Get-Content $pcFile -Raw).Contains('"sleptAt": "' + $recLate.sleptAt + '"') -and -not $pcL.lastSleep.PSObject.Properties['usageBefore'] -and -not $s4.Record.Contains('usageBeforeText') -and (Format-SleepRecord $s4.Record) -notmatch '直前の利用率') "$($s4.Result)`n$(Get-Content $pcFile -Raw)"
+    Check 'スリープの記録: usageBefore を写す条件（前 / 後 / capturedAt が無い / 読めない）' ((Test-UsageBeforeSleep @{ capturedAt = '2026-12-10T16:00:00+09:00' } '2026-12-10T16:38:40+09:00') -and -not (Test-UsageBeforeSleep @{ capturedAt = '2026-12-10T20:30:00+09:00' } '2026-12-10T16:38:40+09:00') -and -not (Test-UsageBeforeSleep @{ fiveHour = @{} } '2026-12-10T16:38:40+09:00') -and -not (Test-UsageBeforeSleep @{ capturedAt = 'x' } '2026-12-10T16:38:40+09:00') -and (Test-UsageBeforeSleep @{ capturedAt = '2026-12-10T07:00:00Z' } '2026-12-10T16:38:40+09:00'))
     if ($IsWindows) {
         # hold-awake.ps1: 後から起動したほうが前のものを置き換え、1 つだけ残る
         $ha = Join-Path $scripts 'hold-awake.ps1'
