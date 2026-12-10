@@ -383,7 +383,10 @@ try {
             if (-not $cwd -or -not (Test-Path -LiteralPath $cwd)) { Write-Log "skip $sid : 作業ディレクトリが無い ($cwd)"; continue }
             if (@($cfg.excludeCwd | Where-Object { $cwd -like $_ }).Count -gt 0) { continue }
             # 保留の印 (state/hold/<ID>.json。auto-loop の keep_session のタスクを持つセッション) の pid が動いていれば、分岐して再開しない。
-            # 元のセッション (Chrome の拡張機能をつないだものなど) を保ち、別のセッションが同じ作業を進めないため。印は消さない (プロセスが終われば次から再開する)
+            # 元のセッション (Chrome の拡張機能をつないだものなど) を保ち、別のセッションが同じ作業を進めないため。印は消さない (プロセスが終われば次から再開する)。
+            # ただし解除時刻の復帰タスクは登録し、復帰したら keepAwakeMinutes だけ PC を起こしておく (保ったセッションが、利用者の入力・リモート操作・
+            # セッションの中の定期の実行で続けられるように)。復帰タスクが無いと、sleep-prompt.ps1 が週の上限でスリープしない (sleepMaxHours で判定するため)
+            $held = $false
             $holdFile = Join-Path $StateDir "hold\$sid.json"
             if (Test-Path -LiteralPath $holdFile) {
                 $hold = $null
@@ -395,11 +398,12 @@ try {
                     try { if ([math]::Abs(($hp.StartTime - [datetime]::Parse([string]$hold.processStart, $null, 'RoundtripKind')).TotalSeconds) -gt 2) { $alive = $false } } catch { }
                 }
                 if ($alive) {
-                    Write-Log ("保留 {0} : 保留の印がある (keep_session。タスク {1}、pid {2} が動いている)。分岐して再開しない" -f $sid, $hold.task, $hold.pid)
-                    continue
+                    Write-Log ("保留 {0} : 保留の印がある (keep_session。タスク {1}、pid {2} が動いている)。分岐して再開しない (解除時刻の復帰タスクは登録する)" -f $sid, $hold.task, $hold.pid)
+                    $held = $true
+                } else {
+                    Write-Log ("保留の印を外す {0} : pid {1} が終わっている" -f $sid, $(if ($hold) { $hold.pid } else { '?' }))
+                    if (-not $DryRun) { Remove-Item -LiteralPath $holdFile -Force -ErrorAction SilentlyContinue }
                 }
-                Write-Log ("保留の印を外す {0} : pid {1} が終わっている" -f $sid, $(if ($hold) { $hold.pid } else { '?' }))
-                if (-not $DryRun) { Remove-Item -LiteralPath $holdFile -Force -ErrorAction SilentlyContinue }
             }
 
             $resetsAt = $null
@@ -425,6 +429,17 @@ try {
                     Write-Log ("待つ {0} : {1} に再開の時刻になるので、このまま待って調べ直す" -f $sid, $due.ToString('HH:mm:ss'))
                     if (-not $recheckAt -or $due -lt $recheckAt) { $recheckAt = $due }
                 } elseif (-not $nextWake -or $due -lt $nextWake) { $nextWake = $due }
+                continue
+            }
+            if ($held) {
+                # 解除時刻を過ぎた保留のセッション: 再開はせず、解除時刻 + keepAwakeMinutes まで PC を起こしておく。
+                # 処理済み (handled) にはしない (保ったプロセスが終われば、次の巡回で上限からの再開をする)
+                $awake = if ($cfg.keepAwakeMinutes) { [math]::Min(240, [math]::Max(1, [double]$cfg.keepAwakeMinutes)) } else { 20 }
+                $until = $due.AddMinutes($awake)
+                if ($now -lt $until) {
+                    Write-Log ("起こしておく {0} ({1}) {2} の上限 (解除 {3}) → {4} まで (保留のセッション。再開はしない) [{5}]" -f $sid, $title, $kind, $resetsAt.ToString('MM/dd HH:mm'), $until.ToString('MM/dd HH:mm'), $cwd)
+                    if (-not $keepAwakeUntil -or $until -gt $keepAwakeUntil) { $keepAwakeUntil = $until }
+                }
                 continue
             }
             # 上限の記録が書かれた直後 (60 秒未満) なら、少し待って調べ直す。
