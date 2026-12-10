@@ -278,6 +278,61 @@ function Get-LoopTasks {
     return $list
 }
 
+# ---- 利用者への質問と回答。20261210-answer-lint ----
+# ダッシュボードの parseQuestions（parse.js）と同じ読み方。answer.ps1（転記）と status.ps1（転記漏れの警告）が使う
+# 質問: `- Q<n>（…）: …`。回答: その下の字下げした `  - 回答: …`（「回答」とコロンの間の括弧書きも許す）
+$script:AnswerLineRx = '^\s+-\s*回答(?:\s*[（(][^）)]*[）)])?\s*[:：]\s*(.*)$'
+
+# 戻り値: [pscustomobject]@{ Questions = @(@{ Id; Line; AnswerLine; LastDetail; Answered }); BadAnswerLines = @(@{ Line; Text }) }
+# 行番号は 0 始まり。BadAnswerLines は、節の中で「回答」で始まるのに上の形で読めない行（字下げが無い・コロンが無いなど）
+function Get-TaskQuestions {
+    param([string[]]$Lines)
+    $qs = [Collections.Generic.List[object]]::new()
+    $bad = [Collections.Generic.List[object]]::new()
+    $inSec = $false; $fence = $false; $cur = $null
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $l = $Lines[$i]
+        if ($l -match '^## ') { $inSec = ($l.Substring(3).Trim() -eq '利用者への質問と回答'); $cur = $null; continue }
+        if (-not $inSec) { continue }
+        if ($l -match '^\s*```') { $fence = -not $fence; continue }
+        if ($fence -or $l -match '^\s*<!--') { continue }
+        if ($l -match '^-\s*(Q\d+)(?![\w])') {
+            $cur = [pscustomobject]@{ Id = $Matches[1].ToUpperInvariant(); Line = $i; AnswerLine = -1; LastDetail = $i; Answered = $false }
+            $qs.Add($cur)
+            continue
+        }
+        $isAnswer = $l -match $script:AnswerLineRx
+        if ($isAnswer -and $cur -and $cur.AnswerLine -lt 0) {
+            $cur.AnswerLine = $i; $cur.LastDetail = $i; $cur.Answered = [bool]$Matches[1].Trim()
+            continue
+        }
+        if (-not $isAnswer -and $l -match '^\s*(?:-\s*)?回答\s*(?:[（(:：]|$)') { $bad.Add([pscustomobject]@{ Line = $i; Text = $l.Trim() }) }
+        if ($cur -and $l -match '^\s+\S') { $cur.LastDetail = $i; continue }
+        if ($l -match '^\S') { $cur = $null }
+    }
+    return [pscustomobject]@{ Questions = @($qs); BadAnswerLines = @($bad) }
+}
+
+# 転記漏れ・読めない回答の行の警告（status.ps1 が未完了のタスクに出す）
+#   未回答なのに waiting でない / waiting なのに未回答が無い（wait: command は除く）/ 読めない回答の行
+function Get-QuestionWarnings {
+    param([string]$Status, [string]$Wait, $Parsed)
+    $w = @()
+    if (-not $Parsed) { return $w }
+    $qs = @($Parsed.Questions)
+    $open = @($qs | Where-Object { -not $_.Answered } | ForEach-Object { $_.Id })
+    if ($open.Count -and $Status -notin @('waiting', 'done', 'dropped', 'archived')) {
+        $w += ('{0} が未回答なのに status: {1}（会話の回答の転記漏れか、waiting にし忘れ。転記は answer.ps1）' -f ($open -join ', '), $Status)
+    }
+    if ($Status -eq 'waiting' -and $qs.Count -and -not $open.Count -and $Wait -ne 'command') {
+        $w += '未回答の質問が無いのに status: waiting（回答が済んだら doing に戻す）'
+    }
+    foreach ($b in @($Parsed.BadAnswerLines)) {
+        $w += ('{0} 行の回答の行が読めない形: {1}（字下げした「  - 回答: …」にする。answer.ps1 <ID> <Q> <回答> -Force で書き直せる）' -f ($b.Line + 1), $b.Text)
+    }
+    return $w
+}
+
 # ---- 依存（depends）とアーカイブ（archived）。20261205-loop-control-archive-dependence ----
 # 先頭の 1 行: depends: <先行|後続> <全て|1つでも> <着手|完了> → <開始|完了>: <ID>, <ID> ; <次の規則>
 # 英語の形（pred|succ all|any start|done -> start|done）も読む。読めない規則は Errors に入れる

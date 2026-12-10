@@ -49,39 +49,15 @@ $raw = [IO.File]::ReadAllText($file.FullName, [Text.UTF8Encoding]::new($false))
 $nl = if ($raw.Contains("`r`n")) { "`r`n" } else { "`n" }
 $lines = [Collections.Generic.List[string]]::new([string[]]($raw -split '\r?\n'))
 
-# 「利用者への質問と回答」の節の中で、質問と回答の行を探す（ダッシュボードの parseQuestions と同じ読み方）
-$answerRx = '^\s+-\s*回答(?:\s*[（(][^）)]*[）)])?\s*[:：]\s*(.*)$'
-$inSec = $false; $fence = $false; $qLine = -1; $aLine = -1; $lastDetail = -1
-$questions = @()   # @{ Id; Answered }
-$cur = $null
-for ($i = 0; $i -lt $lines.Count; $i++) {
-    $l = $lines[$i]
-    if ($l -match '^## ') { $inSec = ($l.Substring(3).Trim() -eq '利用者への質問と回答'); $cur = $null; continue }
-    if (-not $inSec) { continue }
-    if ($l -match '^\s*```') { $fence = -not $fence; continue }
-    if ($fence -or $l -match '^\s*<!--') { continue }
-    if ($l -match '^-\s*(Q\d+)(?![\w])') {
-        $cur = @{ Id = $Matches[1].ToUpperInvariant(); Answered = $false; AnswerSeen = $false }
-        $questions += $cur
-        if ($cur.Id -eq $q) { $qLine = $i; $lastDetail = $i }
-        continue
-    }
-    if ($cur -and -not $cur.AnswerSeen -and $l -match $answerRx) {
-        $cur.AnswerSeen = $true
-        $cur.Answered = [bool]$Matches[1].Trim()
-        if ($cur.Id -eq $q) { $aLine = $i; $lastDetail = $i }
-        continue
-    }
-    if ($cur -and $l -match '^\s+\S') { if ($cur.Id -eq $q) { $lastDetail = $i }; continue }
-    if ($l -match '^\S') { $cur = $null }
-}
-if ($qLine -lt 0) { Stop-With 1 "NG $q が「利用者への質問と回答」に無い: $($file.FullName)" }
+# 「利用者への質問と回答」の節の中で、質問と回答の行を探す（ダッシュボードの parseQuestions と同じ読み方。Get-TaskQuestions）
+$questions = @((Get-TaskQuestions ([string[]]$lines)).Questions)
 $target = $questions | Where-Object { $_.Id -eq $q } | Select-Object -First 1
+if (-not $target) { Stop-With 1 "NG $q が「利用者への質問と回答」に無い: $($file.FullName)" }
 if ($target.Answered -and -not $Force) { Stop-With 1 "NG $q にはもう回答がある（書き換えるなら -Force）" }
 
 $date = (Get-Date).ToString('yyyy-MM-dd')
 $newLine = '  - 回答: {0}（{1}、利用者・{2}、{3} が転記）' -f $text, $date, $Via, $me
-if ($aLine -ge 0) { $lines[$aLine] = $newLine } else { $lines.Insert($lastDetail + 1, $newLine) }
+if ($target.AnswerLine -ge 0) { $lines[$target.AnswerLine] = $newLine } else { $lines.Insert($target.LastDetail + 1, $newLine) }
 $target.Answered = $true
 $out = ($lines -join $nl)
 

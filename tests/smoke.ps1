@@ -246,11 +246,26 @@ try {
     # 会話の回答の転記（answer.ps1。20261210-answer-format）
     [IO.File]::WriteAllText($fileA, ([IO.File]::ReadAllText($fileA, $utf8) -replace '(## 利用者への質問と回答\r?\n\r?\n)', "`$1- Q1（試験）: A と B のどちら`n  - (a) A`n  - 回答:`n- Q2（試験）: 済み`n  - 回答（2026-12-01、利用者）: はい`n"), $utf8)
     Gx $a @('commit', '-qam', 'q') | Out-Null
+    $sq0 = Run 'a' 'status.ps1' @('-NoPull')
+    Check 'status.ps1: waiting で未回答が残るのは正しいので、質問の注意を出さない' ($sq0.Text -notmatch '質問の注意') $sq0.Text
     $an0 = Run 'a' 'answer.ps1' @($id, 'Q2', 'いいえ')
     Check 'answer.ps1: 回答済み（括弧付きの形も）は -Force が無ければ書き換えない' ($an0.Code -eq 1 -and $an0.Text -match 'もう回答がある') $an0.Text
     $an = Run 'a' 'answer.ps1' @($id, '1', 'B にする')
     $anText = [IO.File]::ReadAllText($fileA, $utf8)
     Check 'answer.ps1: 決まった形で転記し、未回答が無くなれば doing に戻して送る' ($an.Code -eq 0 -and $anText -match '(?m)^  - 回答: B にする（\d{4}-\d{2}-\d{2}、利用者・会話、pc-a-claude が転記）\r?$' -and $anText -match '(?m)^status: doing\r?$' -and $anText -match '(?m)^wait:\s*$' -and $anText -match 'Q1 に回答を転記（会話）。未回答が無くなったので doing に戻す' -and (Gx $a @('status', '--porcelain')).Text.Trim() -eq '') "$($an.Text)`n$anText"
+    # 転記漏れ・読めない回答の行の警告（status.ps1。20261210-answer-lint）
+    $qOrig = [IO.File]::ReadAllText($fileA, $utf8)
+    [IO.File]::WriteAllText($fileA, ($qOrig -replace '(- Q2（試験）: 済み\r?\n  - 回答（2026-12-01、利用者）: はい\r?\n)', "`$1- Q3（試験）: 未回答`n  - 回答:`n- 回答: 字下げの無い回答`n"), $utf8)
+    $sq1 = Run 'a' 'status.ps1' @('-NoPull')
+    Check 'status.ps1: waiting でないのに未回答が残ると、質問の注意を出す' ($sq1.Text -match "質問の注意: $([regex]::Escape($id)) — Q3 が未回答なのに status: doing") $sq1.Text
+    Check 'status.ps1: 読めない形の回答の行を、行番号つきで注意する' ($sq1.Text -match '質問の注意: .*\d+ 行の回答の行が読めない形: - 回答: 字下げの無い回答') $sq1.Text
+    $sqj = (Run 'a' 'status.ps1' @('-NoPull', '-Json')).Text | ConvertFrom-Json
+    $sqRow = @($sqj.tasks | Where-Object { $_.id -eq $id })[0]
+    Check 'status.ps1 -Json: questionWarnings に 2 件、印に question' (@($sqRow.questionWarnings).Count -eq 2 -and $sqRow.flag -match 'question') ($sqRow | ConvertTo-Json -Depth 3)
+    [IO.File]::WriteAllText($fileA, ($qOrig -replace '(?m)^status: doing\r?$', 'status: waiting'), $utf8)
+    $sq2 = Run 'a' 'status.ps1' @('-NoPull')
+    Check 'status.ps1: waiting なのに未回答が無いと、戻し忘れを注意する' ($sq2.Text -match "質問の注意: $([regex]::Escape($id)) — 未回答の質問が無いのに status: waiting") $sq2.Text
+    [IO.File]::WriteAllText($fileA, $qOrig, $utf8)
     Gx $b @('pull', '-q', '--rebase') | Out-Null
     $t = Run 'b' 'claim.ps1' @('takeover', $id, '-Note', '利用者の指示')
     Check 'b が引き継げる' ($t.Code -eq 0 -and $t.Text -match 'pc-b-claude が担当') $t.Text
@@ -407,6 +422,14 @@ try {
     Run 'a' 'sync.ps1' @('-Message', 'chrome done') | Out-Null
     # 自動起動の Chrome の有効・無効（Get-KickChromeMode）
     Import-Module (Join-Path $scripts 'lib/AutoLoop.psm1') -Force
+    # 質問と回答の読み方（Get-TaskQuestions。parse.js の parseQuestions と同じ。20261210-answer-lint）
+    $tq = Get-TaskQuestions @('# t', '', '## 利用者への質問と回答', '', '<!-- - Q9: 注釈 -->', '- Q1（2026-12-10、a）: 質問', '  - (a) 選択肢', '  - 回答（2026-12-04、利用者）: はい', '- Q2: 未回答', '  - 回答:', '```', '- Q8: コードの中', '```', '- Q3: 行が無い', '  - 補足', '回答: 字下げも - も無い', '## ログ', '- Q7: 節の外')
+    $tqIds = (@($tq.Questions | ForEach-Object { "$($_.Id)=$($_.Answered)" }) -join ',')
+    Check 'Get-TaskQuestions: 節の中の質問だけを読み、括弧付きの回答を回答済みにする' ($tqIds -eq 'Q1=True,Q2=False,Q3=False') $tqIds
+    Check 'Get-TaskQuestions: 回答の行・補足の行の位置（0 始まり）' ($tq.Questions[0].AnswerLine -eq 7 -and $tq.Questions[1].AnswerLine -eq 9 -and $tq.Questions[2].AnswerLine -eq -1 -and $tq.Questions[2].LastDetail -eq 14) (($tq.Questions | ConvertTo-Json -Compress))
+    Check 'Get-TaskQuestions: 読めない回答の行を拾う' (@($tq.BadAnswerLines).Count -eq 1 -and $tq.BadAnswerLines[0].Line -eq 15) (($tq.BadAnswerLines | ConvertTo-Json -Compress))
+    $tw = @(Get-QuestionWarnings 'waiting' 'command' ([pscustomobject]@{ Questions = @([pscustomobject]@{ Id = 'Q1'; Answered = $true }); BadAnswerLines = @() }))
+    Check 'Get-QuestionWarnings: wait: command の waiting は、未回答が無くても注意しない' ($tw.Count -eq 0) ($tw -join ' / ')
     $kT = [pscustomobject]@{ chrome = 'task' }; $kI = [pscustomobject]@{ chrome = 'inherit' }
     $tC = [pscustomobject]@{ id = '20261210-c'; chrome = $true }; $tN = [pscustomobject]@{ id = '20261210-n'; chrome = $false }
     $m1 = Get-KickChromeMode $kT 'work' @($tN, $tC) '' @($tN, $tC)
