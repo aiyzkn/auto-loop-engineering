@@ -108,8 +108,30 @@ namespace ClaudeAutoResumeGlobal {
 '@
 $powerHandle = [IntPtr]::Zero
 
+# claude の場所: config.json の claudePath が無くなっていたら (インストールの方法の変更・更新で場所が変わる。
+# 例: WinGet 版 (WinGet\Links\claude.exe) からネイティブ版 (~\.local\bin\claude.exe) への移行)、PATH の claude、ネイティブ版の既定の場所の順に探す。
+# 見つからなければ $null
+function Resolve-ClaudePath([string]$Configured) {
+    if ($Configured -and (Test-Path -LiteralPath $Configured)) { return $Configured }
+    $c = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($c) { return $c.Source }
+    $native = Join-Path $HOME '.local\bin\claude.exe'
+    if (Test-Path -LiteralPath $native) { return $native }
+    return $null
+}
+
 try {
     $cfg = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    # 再開に使う claude (resume-session.ps1 も同じ順で探す)。無ければ再開しない (処理済みにせず、次の巡回でまた調べる)
+    $claudeExe = Resolve-ClaudePath ([string]$cfg.claudePath)
+    $claudeWarned = $false
+    function Test-ClaudeForResume {
+        if ($script:claudeWarned) { return [bool]$claudeExe }
+        $script:claudeWarned = $true
+        if (-not $claudeExe) { Write-Log "警告: claude が見つからないので再開しない (config.json の claudePath: $($cfg.claudePath)、PATH にも ~\.local\bin にも無い)"; return $false }
+        if ($claudeExe -ne [string]$cfg.claudePath) { Write-Log "警告: config.json の claudePath ($($cfg.claudePath)) が無い。$claudeExe で再開する (install.ps1 を実行し直すと直る)" }
+        return $true
+    }
     if (-not $DryRun) {
         Add-Type -TypeDefinition $powerType
         $powerHandle = [ClaudeAutoResumeGlobal.Power]::Request('Claude Code の自動再開 (auto-resume.ps1) が、上限で止まったセッションを調べて再開している')
@@ -460,6 +482,7 @@ try {
             if ($attempt -gt $maxReboot + 1) { Write-Log "skip $($m.sessionId) : 再起動からの再開が $maxReboot 回を超えた"; & $drop; continue }
             Write-Log ("再起動後の再開 {0} (再開元 {1}、{2} に開始、起動 {3}) mode={4} cwd={5}" -f $m.sessionId, $resumeFrom, $started.ToString('MM/dd HH:mm'), $bootTime.ToString('MM/dd HH:mm'), $m.mode, $m.cwd)
             if ($DryRun) { $launched++; continue }
+            if (-not (Test-ClaudeForResume)) { continue }   # 印は残す (claude が戻れば次の巡回で再開する)
             $newId = Start-Resume $resumeFrom $m.cwd $m.mode $resumeFrom.Substring(0, 8) $reason $attempt
             $markerId = if ($cfg.forkSession) { $newId } else { $resumeFrom }
             if ($markerId -ne $mf.BaseName) { & $drop }   # 同じ名前なら、新しい resume-session.ps1 が書き直した印なので残す
@@ -605,6 +628,7 @@ try {
 
             Write-Log ("再開 {0} ({1}) {2} の上限 (解除 {3}) mode={4} cwd={5}" -f $sid, $title, $kind, $resetsAt.ToString('MM/dd HH:mm'), $mode, $cwd)
             if ($DryRun) { $launched++; continue }
+            if (-not (Test-ClaudeForResume)) { continue }   # 処理済みにしない (claude が戻れば次の巡回で再開する)
 
             $newId = Start-Resume $sid $cwd $mode $title 'limit' 1
             $handled[$key] = [ordered]@{ resumedAt = (Get-Date).ToString('o'); cwd = $cwd; kind = $kind; mode = $mode; forkedTo = $newId }

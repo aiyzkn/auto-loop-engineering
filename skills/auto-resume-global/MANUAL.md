@@ -115,6 +115,7 @@ pwsh -File ~/.claude/skills/auto-resume-global/scripts/install.ps1 -EnableWakeTi
 - `action: wake` は PC を起こしておくだけで、再開はしない。Claude Code は上限の解除後に止まったターンを自分では続けない（元のウィンドウは上限のメッセージのまま止まる）ので、別の仕組みが再開する場合だけに使う
 - `action: resume` で、解除時刻 + 3 分から最初の巡回（最大 10 分）までの間に元のウィンドウで入力しないと、自動で再開したウィンドウも開く
 - PC の電源が切れている間は再開しない（次のログオン時に再開する）
+- `config.json` の `claudePath` は導入したときの場所。Claude Code の入れ方が変わると（例: WinGet 版からネイティブ版 `~\.local\bin\claude.exe` への移行）、その場所が無くなる。そのときは PATH の `claude`、ネイティブ版の既定の場所の順に探して再開し、ログに「警告: config.json の claudePath (…) が無い」と書く。どこにも無ければ再開せず（処理済みにしない）、次の巡回でまた調べる。`install.ps1` を実行し直すと `claudePath` が新しい場所になる。2026-12-10 に、探し直しが無かったため、解除時刻に起こされた PC で再開が起動せず、無人のスリープのタイムアウト（約 2 分）でまたスリープした
 - Windows Update の再起動は、スリープの抑止に関係なく行われる。再開したセッションがそれで中断したら、次のログオン時にもう一度再開する（この仕組みが再開したセッションだけ。`--session-id` と `--fork-session` を一緒に使える版の Claude Code が要る）
 - 上限の記録のあとに Claude Code が差し込む `user` の記録（バックグラウンドのサブエージェントの通知 `<task-notification>`、`isMeta` の記録）は、利用者の入力とみなさない。見分けには記録の `origin.kind` / `promptSource` / `isMeta` を使う（内部形式。版が変わったら `Test-SyntheticUser` を実物の記録に合わせて直す）
 - `-EnableWakeTimers` はバッテリ駆動時の設定を変えない (ノート PC がバッテリで勝手に起きないように)

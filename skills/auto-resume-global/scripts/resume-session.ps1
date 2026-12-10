@@ -35,6 +35,27 @@ foreach ($n in @('CLAUDECODE', 'CLAUDE_PID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUD
 
 $cfg = Get-Content (Join-Path $PSScriptRoot 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 
+# claude の場所: config.json の claudePath が無くなっていたら (インストールの方法の変更・更新で場所が変わる。
+# 例: WinGet 版 (WinGet\Links\claude.exe) からネイティブ版 (~\.local\bin\claude.exe) への移行)、PATH の claude、ネイティブ版の既定の場所の順に探す。
+# 見つからなければ $null
+function Resolve-ClaudePath([string]$Configured) {
+    if ($Configured -and (Test-Path -LiteralPath $Configured)) { return $Configured }
+    $c = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($c) { return $c.Source }
+    $native = Join-Path $HOME '.local\bin\claude.exe'
+    if (Test-Path -LiteralPath $native) { return $native }
+    return $null
+}
+$claudeExe = Resolve-ClaudePath ([string]$cfg.claudePath)
+if (-not $claudeExe) {
+    # 印を置かずに終わる (auto-resume.ps1 は「印が 90 秒たっても現れない」と記録する)
+    Write-Host "claude が見つかりません (config.json の claudePath: $($cfg.claudePath)、PATH にも ~\.local\bin にも無い)。install.ps1 を実行し直してください" -ForegroundColor Red
+    exit 1
+}
+if ($claudeExe -ne [string]$cfg.claudePath) {
+    Write-Host "config.json の claudePath ($($cfg.claudePath)) が無いので、$claudeExe を使います。install.ps1 を実行し直すと直ります" -ForegroundColor Yellow
+}
+
 # スリープさせない要求 (PowerCreateRequest / PowerSetRequest(PowerRequestSystemRequired))。auto-resume.ps1 と同じもの。
 # 要求はプロセスが持つハンドルに付き、スレッドに依らない。SetThreadExecutionState も併せて使う。どちらも claude が終われば解く
 Add-Type -TypeDefinition @'
@@ -137,7 +158,7 @@ if ($cfg.forkSession -and $NewSessionId -and -not ($cfg.PSObject.Properties['arc
 }
 
 try {
-    & $cfg.claudePath @claudeArgs
+    & $claudeExe @claudeArgs
 }
 finally {
     # 正常に終わった (利用者が閉じた・終了した) ときだけ消える。再起動で強制終了されたときは残る

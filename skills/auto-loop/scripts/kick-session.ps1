@@ -39,8 +39,14 @@ try { $arCfg = [IO.File]::ReadAllText((Join-Path $arHome 'config.json'), $utf8) 
 
 $claude = ''
 if ($arCfg -and $arCfg.PSObject.Properties['claudePath'] -and $arCfg.claudePath -and (Test-Path -LiteralPath $arCfg.claudePath)) { $claude = [string]$arCfg.claudePath }
-else { $c = Get-Command claude -ErrorAction SilentlyContinue; if ($c) { $claude = $c.Source } }
-if (-not $claude) { Write-LoopLog 'kick' 'claude が見つからない（auto-resume-global の claudePath も PATH も無い）'; Write-Host 'claude が見つかりません'; exit 1 }
+else {
+    # claudePath が無くなっていたら (WinGet 版からネイティブ版への移行など)、PATH の claude、ネイティブ版の既定の場所の順に探す
+    $c = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($c) { $claude = $c.Source }
+    elseif (Test-Path -LiteralPath (Join-Path $HOME '.local\bin\claude.exe')) { $claude = Join-Path $HOME '.local\bin\claude.exe' }
+    if ($claude -and $arCfg -and $arCfg.PSObject.Properties['claudePath'] -and $arCfg.claudePath) { Write-LoopLog 'kick' "auto-resume-global の claudePath ($($arCfg.claudePath)) が無い。$claude を使う（auto-resume-global の install.ps1 を実行し直すと直る）" }
+}
+if (-not $claude) { Write-LoopLog 'kick' 'claude が見つからない（auto-resume-global の claudePath も PATH も ~\.local\bin も無い）'; Write-Host 'claude が見つかりません'; exit 1 }
 
 # スリープさせない要求（プロセスが持つハンドルに付く。claude が終われば解く）
 $power = [IntPtr]::Zero
