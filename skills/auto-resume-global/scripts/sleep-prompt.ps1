@@ -145,6 +145,97 @@ try {
         return [pscustomobject]@{ Lines = $lines; Text = $text; FromStart = ($start -eq 0) }
     }
 
+    # 上限の手前で Claude が自分で止めたか (猶予の知らせ。auto-resume.ps1 と sleep-prompt.ps1 で同じ判定)。
+    # Claude Code は上限に近づくと、usageLimitNote が wrap_up の meta 記録 ([Usage limit reached; a short grace allowance remains …]) を差し込み、
+    # Claude はそれを読んでターンを終える (end_turn)。このとき上限のエラー (usage_limit_reached) も StopFailure も出ないので、
+    # Test-LimitRecord では見つからず、スリープも復帰タスクも動かない (2026-12-10 に実物で確認。Claude Code 2.1.317)。
+    # 最後の会話が end_turn の応答で、その後に利用者の入力が無く、それより前 (最後の利用者の入力より後) に wrap_up の記録があれば、
+    # 上限で止まったとみなし、上限の記録の形 (apiError・apiErrorParams.rate_limit_info) に直して返す (wrapUp = $true)。
+    # 解除時刻は記録に無いので、使用率の控え (Get-UsageReset) から取る。取れなければ解除時刻を付けない (呼び出し側が fallbackWaitMinutes で試す。
+    # まだ上限なら、再開したセッションが本物の上限の記録を書き、次からはその解除時刻を使う)
+    function ConvertTo-WrapUpOffset($Value) {
+        if ($null -eq $Value -or $Value -eq '') { return $null }
+        # PowerShell 7 の ConvertFrom-Json は ISO の時刻を [datetime] に変える。5.1 は文字列のまま
+        if ($Value -is [datetime]) { return [DateTimeOffset]$Value }
+        try { return [DateTimeOffset]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture) } catch { return $null }
+    }
+
+    # 使用率の控え (config.json の usageSnapshotPath。既定は auto-loop の statusline-usage.ps1 が書く ~/.claude/auto-loop/state/usage.json) から、
+    # 止まった時刻に上限に近かった窓 (使用率が wrapUpUsagePercent 以上。既定 90) の解除時刻を返す。両方なら遅いほう。
+    # 控えが無い・止まった時刻より 30 分以上古い・どの窓も近くない なら $null
+    function Get-UsageReset($Config, [DateTimeOffset]$StopAt) {
+        $path = if ($Config -and $Config.PSObject.Properties['usageSnapshotPath'] -and $Config.usageSnapshotPath) { [Environment]::ExpandEnvironmentVariables([string]$Config.usageSnapshotPath) }
+        else { Join-Path $env:USERPROFILE '.claude\auto-loop\state\usage.json' }
+        $min = if ($Config -and $Config.PSObject.Properties['wrapUpUsagePercent'] -and $Config.wrapUpUsagePercent) { [double]$Config.wrapUpUsagePercent } else { 90 }
+        if (-not (Test-Path -LiteralPath $path)) { return $null }
+        try { $u = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $null }
+        $cap = if ($u.PSObject.Properties['capturedAt']) { ConvertTo-WrapUpOffset $u.capturedAt } else { $null }
+        if (-not $cap -or $cap -lt $StopAt.AddMinutes(-30)) { return $null }
+        $best = $null
+        foreach ($w in @(@{ Name = 'fiveHour'; Type = 'five_hour' }, @{ Name = 'sevenDay'; Type = 'seven_day' })) {
+            if (-not $u.PSObject.Properties[$w.Name]) { continue }
+            $x = $u.($w.Name)
+            if (-not $x -or -not $x.PSObject.Properties['usedPercentage'] -or [double]$x.usedPercentage -lt $min) { continue }
+            $at = if ($x.PSObject.Properties['resetsAt']) { ConvertTo-WrapUpOffset $x.resetsAt } else { $null }
+            if (-not $at -or $at -le $StopAt) { continue }
+            if (-not $best -or $at -gt $best.At) { $best = @{ At = $at; Type = $w.Type } }
+        }
+        if (-not $best) { return $null }
+        return @{ resetsAt = $best.At.ToUnixTimeSeconds(); type = $best.Type }
+    }
+
+    function Get-WrapUpStop([string]$Path, $Config) {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $lines = (Read-SessionTail $Path 4MB).Lines
+        $lastAsst = $null
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $line = $lines[$i]
+            if (-not $line.StartsWith('{"parentUuid"')) { continue }   # 会話の記録だけ
+            try { $r = $line | ConvertFrom-Json } catch { continue }
+            if ($r.type -ne 'user' -and $r.type -ne 'assistant') { continue }
+            if ($r.PSObject.Properties['isSidechain'] -and $r.isSidechain) { continue }
+            if ($r.type -eq 'assistant') {
+                if (-not $lastAsst) {
+                    $stop = if ($r.message -and $r.message.PSObject.Properties['stop_reason']) { $r.message.stop_reason } else { $null }
+                    if ($stop -ne 'end_turn') { return $null }   # ターンの途中・上限のエラーなど: 対象外 (上限のエラーは Test-LimitRecord が見る)
+                    $lastAsst = $r
+                }
+                continue
+            }
+            if ($r.PSObject.Properties['usageLimitNote'] -and $r.usageLimitNote -eq 'wrap_up') {
+                if (-not $lastAsst) { return $null }   # 知らせのあと、まだ応答を終えていない
+                $stopAt = ConvertTo-WrapUpOffset $lastAsst.timestamp
+                if (-not $stopAt) { return $null }
+                # 古い止まり方 (導入より前・利用者が放っておいたもの) は対象にしない。既定 12 時間 (5 時間の窓は必ずこの間に解除される)
+                $maxAge = if ($Config -and $Config.PSObject.Properties['wrapUpMaxAgeHours'] -and $Config.wrapUpMaxAgeHours) { [double]$Config.wrapUpMaxAgeHours } else { 12 }
+                if ($stopAt -lt [DateTimeOffset]::Now.AddHours(-$maxAge)) { return $null }
+                $reset = Get-UsageReset $Config $stopAt
+                $info = [ordered]@{ rateLimitType = 'wrap_up' }
+                if ($reset) { $info = [ordered]@{ resetsAt = $reset.resetsAt; rateLimitType = ('{0} (wrap_up)' -f $reset.type) } }
+                $rec = [ordered]@{
+                    type = 'assistant'; sessionId = $r.sessionId; uuid = $r.uuid; timestamp = $lastAsst.timestamp
+                    apiError = 'usage_limit_reached'; wrapUp = $true
+                    apiErrorParams = [pscustomobject]@{ rate_limit_info = [pscustomobject]$info }
+                }
+                if ($r.PSObject.Properties['entrypoint']) { $rec.entrypoint = $r.entrypoint }
+                if ($lastAsst.PSObject.Properties['slug']) { $rec.slug = $lastAsst.slug }
+                return [pscustomobject]$rec
+            }
+            # ツールの結果は利用者の入力ではない (知らせのあとに作業を少し続けたとき)
+            $content = if ($r.message) { $r.message.content } else { $null }
+            $toolResult = $false
+            if ($content -is [array]) { foreach ($c in $content) { if ($c -and $c.PSObject.Properties['type'] -and $c.type -eq 'tool_result') { $toolResult = $true } } }
+            if ($toolResult) { continue }
+            # Claude Code が差し込む記録 (isMeta・通知など。Test-SyntheticUser と同じ判定) も飛ばす
+            if ($r.PSObject.Properties['isMeta'] -and $r.isMeta) { continue }
+            if ($r.PSObject.Properties['origin'] -and $r.origin -and $r.origin.PSObject.Properties['kind'] -and $r.origin.kind -ne 'human') { continue }
+            if ($r.PSObject.Properties['promptSource'] -and $r.promptSource -eq 'system') { continue }
+            if ($content -is [string] -and $content -match '^\s*<(task-notification|system-reminder)>') { continue }
+            return $null   # 利用者の入力がある (知らせが無い、または知らせのあとに利用者が続けた)
+        }
+        return $null
+    }
+
     $getLimit = {
         if (-not (Test-Path -LiteralPath $TranscriptPath)) { return $null }
         # まず末尾 4 MB。その中に会話の記録が無く、記録がもっと大きければ 32 MB で読み直す (auto-resume.ps1 の Get-LastTurn と同じ)
@@ -157,6 +248,8 @@ try {
                 if (($r.type -ne 'user' -and $r.type -ne 'assistant') -or $r.isSidechain) { continue }
                 if (& $isSynthetic $r) { continue }
                 if (Test-LimitRecord $r) { return $r }
+                # 上限の手前で Claude が自分で止めた (猶予の知らせ)。auto-resume.ps1 の巡回が見つけて、この確認を出す
+                if ($r.type -eq 'assistant') { return (Get-WrapUpStop $TranscriptPath $cfg) }
                 return $null
             }
             if ($tail.FromStart) { break }
