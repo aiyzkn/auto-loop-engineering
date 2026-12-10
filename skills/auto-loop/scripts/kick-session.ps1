@@ -14,7 +14,10 @@
 param(
     [Parameter(Mandatory)][string]$SessionId,
     [ValidateSet('work', 'idle')][string]$Kind = 'work',
-    [ValidatePattern('^$|^\d{8}-[A-Za-z0-9][A-Za-z0-9-]*$')][string]$Task = ''   # 即時実行で指定されたタスク（kick.ps1 -Trigger now）
+    [ValidatePattern('^$|^\d{8}-[A-Za-z0-9][A-Za-z0-9-]*$')][string]$Task = '',   # 即時実行で指定されたタスク（kick.ps1 -Trigger now）
+    # Claude in Chrome: on = --chrome（chrome: true のタスクのために起こす）/ off = --no-chrome / 空 = どちらも付けない（kick.chrome = inherit）
+    [ValidateSet('', 'on', 'off')][string]$Chrome = '',
+    [string]$ChromeTasks = ''   # on のとき、Chrome が要るタスクの ID（カンマ区切り。指示に書く）
 )
 $ErrorActionPreference = 'Stop'
 
@@ -82,7 +85,7 @@ namespace AutoLoopKick {
 
 Set-Location -LiteralPath $repo
 $Host.UI.RawUI.WindowTitle = "auto-loop $Kind $SessionId"
-Write-Host "auto-loop: 起動時・スリープ解除時の確認で、セッションを起こします（$Kind、mode=$($kick.permissionMode)）" -ForegroundColor Cyan
+Write-Host "auto-loop: 起動時・スリープ解除時の確認で、セッションを起こします（$Kind、mode=$($kick.permissionMode)$(if ($Chrome) { "、chrome=$Chrome" })）" -ForegroundColor Cyan
 if ($kick.idleCloseMinutes -gt 0) { Write-Host "記録が $($kick.idleCloseMinutes) 分のあいだ書かれなければ、このセッションを終わらせます（状態はタスクファイルに残ります）" -ForegroundColor DarkGray }
 
 $prompt = [string]$kick.prompt
@@ -93,7 +96,14 @@ if (-not $prompt) {
 if ($Task) {
     $prompt += " 利用者がダッシュボードから、タスク $Task の即時実行を頼みました。next の優先度の判定（7.1）より先に、このタスクを再開（自分が担当中なら /auto-loop resume）または着手（/auto-loop start $Task）してください。緊急（priority: urgent）のタスクがあるときと、承認の境界（policy.md）は、いつもどおりです。"
 }
+if ($Chrome -eq 'on') {
+    $prompt += " このセッションは Claude in Chrome を有効にして起動しました（Chrome が要るタスク: $ChromeTasks）。chrome: true のタスクに着手・再開する前に、Chrome のツール（tabs_context_mcp）でつながるかを確かめ、つながらなければ、そのタスクを status: waiting・wait: command にして「Chrome を起動し、拡張機能が Claude Code につながる状態にしてください」と質問に書いて待ってください（AGENTS.md「3. タスクの状態と担当」の chrome）。"
+}
+elseif ($Chrome -eq 'off') {
+    $prompt += ' このセッションは Claude in Chrome を無効にして起動しました。chrome: true のタスクには着手・再開せず、次の自動起動に任せてください。'
+}
 $claudeArgs = @('--session-id', $SessionId)
+if ($Chrome -eq 'on') { $claudeArgs += '--chrome' } elseif ($Chrome -eq 'off') { $claudeArgs += '--no-chrome' }
 if ($kick.remoteControl) { $claudeArgs += @('--remote-control', "auto-loop ($(if ($Task) { "即時実行 $Task" } elseif ($Kind -eq 'idle') { '手が空いたとき' } else { '自動起動' }) $(Get-Date -Format 'MM/dd HH:mm'))") }
 $claudeArgs += @('--permission-mode', [string]$kick.permissionMode, $prompt)
 

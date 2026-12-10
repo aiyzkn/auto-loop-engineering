@@ -378,6 +378,40 @@ try {
     [IO.File]::WriteAllText($pzFile, ($pzOrig -replace '(?m)^status:.*$', 'status: dropped'), $utf8)
     Run 'a' 'sync.ps1' @('-Message', 'paused done') | Out-Null
 
+    Write-Output '9b2. Chrome が要るタスク（chrome）'
+    $cr = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', 'Chrome の件', '-Slug', 'chrome', '-Chrome')
+    $crId = (($cr.Text -split "`n")[0] -replace '^OK ', '').Trim()
+    $crFile = Join-Path $a "projects/demo/tasks/$crId.md"; $crOrig = [IO.File]::ReadAllText($crFile, $utf8)
+    Check 'new-task.ps1 -Chrome で chrome: true が入る（ひな形の chrome: の行を埋める。行は 1 つ）' ($crOrig -match '(?m)^chrome: true\s*$' -and ([regex]::Matches($crOrig, '(?m)^chrome:')).Count -eq 1) $crOrig.Substring(0, [math]::Min(400, $crOrig.Length))
+    $cst = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
+    $ct = @($cst.tasks | Where-Object { $_.id -eq $crId })[0]
+    Check '一覧に chrome が出る' ($ct.chrome -and $ct.flag -match 'chrome') ($ct | ConvertTo-Json -Compress)
+    # ひな形に chrome: の行が無い古い指令リポジトリでも、keep_session: の次に足す
+    $tplPath = Join-Path $a 'templates/task.md'; $tplOrig = [IO.File]::ReadAllText($tplPath, $utf8)
+    [IO.File]::WriteAllText($tplPath, ($tplOrig -replace '(?m)^chrome:\r?\n', ''), $utf8)
+    $cr2 = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', 'Chrome の件（古いひな形）', '-Slug', 'chrome-old', '-Chrome')
+    $cr2File = Join-Path $a "projects/demo/tasks/$((($cr2.Text -split "`n")[0] -replace '^OK ', '').Trim()).md"
+    $cr2Text = [IO.File]::ReadAllText($cr2File, $utf8)
+    Check '古いひな形でも -Chrome は keep_session: の次に chrome: true を足す' ($tplOrig -match '(?m)^chrome:\s*$' -and $cr2Text -match '(?m)^keep_session:.*\nchrome: true') $cr2Text.Substring(0, [math]::Min(400, $cr2Text.Length))
+    [IO.File]::WriteAllText($tplPath, $tplOrig, $utf8)
+    Remove-Item -LiteralPath $cr2File -Force
+    [IO.File]::WriteAllText($crFile, ($crOrig -replace '(?m)^status:.*$', 'status: dropped'), $utf8)
+    Run 'a' 'sync.ps1' @('-Message', 'chrome done') | Out-Null
+    # 自動起動の Chrome の有効・無効（Get-KickChromeMode）
+    Import-Module (Join-Path $scripts 'lib/AutoLoop.psm1') -Force
+    $kT = [pscustomobject]@{ chrome = 'task' }; $kI = [pscustomobject]@{ chrome = 'inherit' }
+    $tC = [pscustomobject]@{ id = '20261210-c'; chrome = $true }; $tN = [pscustomobject]@{ id = '20261210-n'; chrome = $false }
+    $m1 = Get-KickChromeMode $kT 'work' @($tN, $tC) '' @($tN, $tC)
+    $m2 = Get-KickChromeMode $kT 'work' @($tN) '' @($tN, $tC)
+    $m3 = Get-KickChromeMode $kT 'work' @($tC) '20261210-n' @($tN, $tC)
+    $m4 = Get-KickChromeMode $kT 'work' @($tN) '20261210-c' @($tN, $tC)
+    $m5 = Get-KickChromeMode $kT 'idle' @($tC) '' @($tN, $tC)
+    $m6 = Get-KickChromeMode $kI 'work' @($tC) '' @($tC)
+    $m7 = Get-KickChromeMode (Get-KickConfig ([pscustomobject]@{ kick = [pscustomobject]@{ enabled = $false } })) 'work' @($tC) '' @($tC)
+    Check 'kick.chrome=task: きっかけのタスクに chrome があれば on、無ければ off。即時実行は指定のタスクで決める。idle は off。inherit は付けない。既定は task' (
+        $m1.Mode -eq 'on' -and ($m1.Tasks -join ',') -eq '20261210-c' -and $m2.Mode -eq 'off' -and $m3.Mode -eq 'off' -and $m4.Mode -eq 'on' -and ($m4.Tasks -join ',') -eq '20261210-c' -and
+        $m5.Mode -eq 'off' -and $m6.Mode -eq '' -and $m7.Mode -eq 'on') "$($m1.Mode) $($m2.Mode) $($m3.Mode) $($m4.Mode) $($m5.Mode) '$($m6.Mode)' $($m7.Mode)"
+
     Write-Output '9c. 依存（depends）とアーカイブ（archived）'
     $dA = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', '依存の先行', '-Slug', 'dep-pre')
     $dAId = (($dA.Text -split "`n")[0] -replace '^OK ', '').Trim()
