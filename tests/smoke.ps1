@@ -243,6 +243,14 @@ try {
     Check 'waiting の種類（wait）を先頭に書き、ログに残す' ($hw.Code -eq 0 -and $hwText -match '(?m)^wait: command$' -and $hwText -match 'checkpoint（waiting・command）: コマンドの実行を依頼') $hw.Text
     $hwx = Run 'a' 'claim.ps1' @('heartbeat', $id, '-Status', 'doing', '-Wait', 'spec')
     Check '-Wait は -Status waiting のときだけ（終了コード 1、書かない）' ($hwx.Code -eq 1 -and [IO.File]::ReadAllText($fileA, $utf8) -match '(?m)^wait: command$') $hwx.Text
+    # 会話の回答の転記（answer.ps1。20261210-answer-format）
+    [IO.File]::WriteAllText($fileA, ([IO.File]::ReadAllText($fileA, $utf8) -replace '(## 利用者への質問と回答\r?\n\r?\n)', "`$1- Q1（試験）: A と B のどちら`n  - (a) A`n  - 回答:`n- Q2（試験）: 済み`n  - 回答（2026-12-01、利用者）: はい`n"), $utf8)
+    Gx $a @('commit', '-qam', 'q') | Out-Null
+    $an0 = Run 'a' 'answer.ps1' @($id, 'Q2', 'いいえ')
+    Check 'answer.ps1: 回答済み（括弧付きの形も）は -Force が無ければ書き換えない' ($an0.Code -eq 1 -and $an0.Text -match 'もう回答がある') $an0.Text
+    $an = Run 'a' 'answer.ps1' @($id, '1', 'B にする')
+    $anText = [IO.File]::ReadAllText($fileA, $utf8)
+    Check 'answer.ps1: 決まった形で転記し、未回答が無くなれば doing に戻して送る' ($an.Code -eq 0 -and $anText -match '(?m)^  - 回答: B にする（\d{4}-\d{2}-\d{2}、利用者・会話、pc-a-claude が転記）\r?$' -and $anText -match '(?m)^status: doing\r?$' -and $anText -match '(?m)^wait:\s*$' -and $anText -match 'Q1 に回答を転記（会話）。未回答が無くなったので doing に戻す' -and (Gx $a @('status', '--porcelain')).Text.Trim() -eq '') "$($an.Text)`n$anText"
     Gx $b @('pull', '-q', '--rebase') | Out-Null
     $t = Run 'b' 'claim.ps1' @('takeover', $id, '-Note', '利用者の指示')
     Check 'b が引き継げる' ($t.Code -eq 0 -and $t.Text -match 'pc-b-claude が担当') $t.Text
