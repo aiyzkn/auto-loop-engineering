@@ -542,6 +542,38 @@ try {
     (Get-Item $sFile).LastWriteTime = (Get-Date).AddMinutes(-40)
     $aUser = Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240
     Check 'ツールの実行中でなければ、longToolMinutes は効かない（stale）' ($aUser.State -eq 'stale' -and -not $aUser.PendingTool) ($aUser | Out-String)
+    # バックグラウンドのタスクの終わりを待って、ターンを終えたセッション（20261205-loopkit-busy-bg-task。2026-12-05 の a32fce54 の形）
+    $bgTs = (Get-Date).AddMinutes(-3).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    $bgLaunch = { param($id) '{"parentUuid":"p","isSidechain":false,"type":"user","timestamp":"' + $bgTs + '","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"Command running in background with ID: ' + $id + '."}]},"toolUseResult":{"stdout":"","stderr":"","interrupted":false,"backgroundTaskId":"' + $id + '"}}' }
+    $agLaunch = '{"parentUuid":"p","isSidechain":false,"type":"user","timestamp":"' + $bgTs + '","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"Async agent launched"}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a0123456789abcdef"}}'
+    $endTurn = '{"parentUuid":"p","isSidechain":false,"type":"assistant","timestamp":"' + $bgTs + '","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"待ちます"}]}}'
+    $notice = { param($id) '{"parentUuid":"p","isSidechain":false,"type":"user","timestamp":"' + $bgTs + '","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification>\n<task-id>' + $id + '</task-id>\n<status>completed</status>\n</task-notification>"}}' }
+    $queued = { param($id) '{"type":"queue-operation","operation":"enqueue","timestamp":"' + $bgTs + '","content":"<task-notification>\n<task-id>' + $id + '</task-id>\n<status>completed</status>"}' }
+    [IO.File]::WriteAllText($sFile, "$recUser`n$(& $bgLaunch 'b8kdcz9mj')`n$(& $bgLaunch 'bljlqhxhz')`n$endTurn`n", $utf8)
+    $aBg = Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240
+    Check 'バックグラウンドのタスクの終わりを待つセッションは、入力待ちではなく動いているとみなす' ($aBg.State -eq 'working' -and $aBg.PendingTool -and $aBg.BackgroundTasks -eq 2) ($aBg | Out-String)
+    [IO.File]::WriteAllText($sFile, "$recUser`n$(& $bgLaunch 'b8kdcz9mj')`n$endTurn`n$(& $notice 'b8kdcz9mj')`n", $utf8)
+    Check '終わりの通知が届けば、入力待ち' ((Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240).State -eq 'waiting-input')
+    [IO.File]::WriteAllText($sFile, "$recUser`n$(& $bgLaunch 'b8kdcz9mj')`n$(& $queued 'b8kdcz9mj')`n$endTurn`n", $utf8)
+    Check '通知が queue-operation だけでも、届いたとみなす' ((Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240).State -eq 'waiting-input')
+    [IO.File]::WriteAllText($sFile, "$recUser`n$agLaunch`n$endTurn`n", $utf8)
+    $aAg = Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240
+    Check 'バックグラウンドのサブエージェントの終わりを待つセッションも、動いているとみなす' ($aAg.State -eq 'working' -and $aAg.BackgroundTasks -eq 1) ($aAg | Out-String)
+    [IO.File]::WriteAllText($sFile, "$recUser`n$(& $bgLaunch 'b8kdcz9mj')`n$endTurn`n", $utf8)
+    $bgOld = (Get-Date).AddMinutes(-300).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    [IO.File]::WriteAllText($sFile, ((Get-Content $sFile -Raw) -replace [regex]::Escape($bgTs), $bgOld), $utf8)
+    Check 'バックグラウンドのタスクを待っていても、longToolMinutes を超えれば stale' ((Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240).State -eq 'stale')
+    # セッションのプロセスの印（~/.claude/sessions/<pid>.json）があれば、プロセスが動いているときだけ数える
+    [IO.File]::WriteAllText($sFile, "$recUser`n$(& $bgLaunch 'b8kdcz9mj')`n$endTurn`n", $utf8)
+    $sessDir = Join-Path (Split-Path $projFake) 'sessions'
+    New-Item -ItemType Directory -Force $sessDir | Out-Null
+    $sid0 = [IO.Path]::GetFileNameWithoutExtension($sFile)
+    Check 'セッションのプロセスの印が無ければ（終わった）、バックグラウンドのタスクを数えない' ((Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240).State -eq 'waiting-input')
+    [IO.File]::WriteAllText((Join-Path $sessDir "$PID.json"), (@{ pid = $PID; sessionId = $sid0 } | ConvertTo-Json), $utf8)
+    Check 'セッションのプロセスが動いていれば、バックグラウンドのタスクを数える' ((Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240).State -eq 'working')
+    [IO.File]::WriteAllText((Join-Path $sessDir "$PID.json"), (@{ pid = 999999; sessionId = $sid0 } | ConvertTo-Json), $utf8)
+    Check 'プロセスが終わっていれば（pid が無い）数えない' ((Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240).State -eq 'waiting-input')
+    Remove-Item $sessDir -Recurse -Force
     Remove-Item $sFile -Force
     [IO.File]::WriteAllText((Join-Path $arFake 'disabled'), '', $utf8)
     $k4 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
