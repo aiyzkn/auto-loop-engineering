@@ -32,6 +32,8 @@
    pwsh -NoProfile -File <scripts>/claim.ps1 heartbeat <タスク ID> -Note '<1 行の要約>'
    pwsh -NoProfile -File <scripts>/claim.ps1 heartbeat <タスク ID> -Status waiting -Note '<何を待っているか>'
    pwsh -NoProfile -File <scripts>/claim.ps1 heartbeat <タスク ID> -Status waiting -Wait <spec|approval|command|answer> -Note '<何を待っているか>'
+   # 利用者が会話で質問に答えたら、手で書かずに転記する（未回答が無くなれば doing に戻して送る）
+   pwsh -NoProfile -File <scripts>/answer.ps1 <タスク ID> <Q 番号> '<回答>'
    ```
 
    `-Status` は `doing`（既定のまま）/ `waiting`（利用者の判断・承認待ち）/ `review`（PR / MR のマージ待ち）/ `blocked`（外部の要因）。待ちが解けたら `-Status doing` で戻す（ダッシュボードで回答がそろったときは、ダッシュボードが戻している）
