@@ -2,7 +2,7 @@
 .SYNOPSIS
   自動再開のタスクを削除する。
   -RestoreWakeTimers で、スリープ解除タイマー (電源接続時) を install.ps1 -EnableWakeTimers の前の値に戻す。
-  ~/.claude/settings.json に足したフック (StopFailure の sleep-on-limit.ps1) も外す。
+  ~/.claude/settings.json に足したフック (StopFailure・Stop の sleep-on-limit.ps1) も外す。
   スクリプト・設定・ログ (このフォルダ) は残す。一時的に止めるだけなら、このフォルダに disabled という空ファイルを置く。
 #>
 param([switch]$RestoreWakeTimers, [string]$SettingsPath = (Join-Path $env:USERPROFILE '.claude\settings.json'))
@@ -26,14 +26,17 @@ if ($RestoreWakeTimers) {
 # 上限で止まったらスリープするフックを外す (ほかのフックは残す)
 if (Test-Path $SettingsPath) {
     $settings = Get-Content $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($settings.PSObject.Properties['hooks'] -and $settings.hooks.PSObject.Properties['StopFailure']) {
+    foreach ($ev in @('StopFailure', 'Stop')) {
+        if (-not ($settings.PSObject.Properties['hooks'] -and $settings.hooks.PSObject.Properties[$ev])) { continue }
+        $before = @($settings.hooks.$ev | ForEach-Object { @($_.hooks) }).Count
         $groups = @()
-        foreach ($g in @($settings.hooks.StopFailure)) {
+        foreach ($g in @($settings.hooks.$ev)) {
             $rest = @($g.hooks | Where-Object { $_.command -notlike '*sleep-on-limit.ps1*' })
             if ($rest.Count -gt 0) { $g.hooks = $rest; $groups += $g }
         }
-        if ($groups.Count -gt 0) { $settings.hooks.StopFailure = $groups } else { $settings.hooks.PSObject.Properties.Remove('StopFailure') }
+        if (@($groups | ForEach-Object { @($_.hooks) }).Count -eq $before) { continue }
+        if ($groups.Count -gt 0) { $settings.hooks.$ev = $groups } else { $settings.hooks.PSObject.Properties.Remove($ev) }
         [IO.File]::WriteAllText($SettingsPath, ($settings | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
-        Write-Host "フック StopFailure (sleep-on-limit.ps1) を外しました: $SettingsPath"
+        Write-Host "フック $ev (sleep-on-limit.ps1) を外しました: $SettingsPath"
     }
 }

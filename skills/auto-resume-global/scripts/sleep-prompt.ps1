@@ -19,6 +19,9 @@
   タスクの登録もスリープもせず、判断をログに書くだけ
 .PARAMETER SimulateClick
   試験用: 確認の画面を出してすぐに、そのボタン (sleep / cancel) を押す
+.PARAMETER WrapUpOnly
+  Stop フック (sleep-on-limit.ps1) から: 猶予の知らせのあと止まったとき (Get-WrapUpStop) だけ確認を出す。
+  そうでなければ、ログも書かずに終わる (ターンが終わるたびに呼ばれるため)
 .PARAMETER CheckAuthOnly
   gh / glab の認証だけを確かめて表示し、終わる (確認の画面は出さない。-TranscriptPath は要らない)
 #>
@@ -28,6 +31,7 @@ param(
     [int]$WaitRecordSeconds = 20,
     [switch]$DryRun,
     [ValidateSet('', 'sleep', 'cancel')][string]$SimulateClick = '',
+    [switch]$WrapUpOnly,
     [switch]$CheckAuthOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -259,7 +263,28 @@ try {
     $deadline = (Get-Date).AddSeconds($WaitRecordSeconds)
     $rec = & $getLimit
     while (-not $rec -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500; $rec = & $getLimit }
-    if (-not $rec) { Write-Log "スリープしない: 利用上限の記録が無い (一時的な 429 など) $TranscriptPath"; exit 0 }
+    if (-not $rec) { if (-not $WrapUpOnly) { Write-Log "スリープしない: 利用上限の記録が無い (一時的な 429 など) $TranscriptPath" }; exit 0 }
+    # 猶予の知らせで止まったもの: 1 つの止まり方に 1 回だけ確認を出す (Stop フックと auto-resume.ps1 の巡回の両方から来るため。state/wrapup-sleep.json)
+    $isWrapUp = [bool]($rec.PSObject.Properties['wrapUp'] -and $rec.wrapUp)
+    if ($WrapUpOnly -and -not $isWrapUp) { exit 0 }
+    if ($isWrapUp) {
+        $offerFile = Join-Path $Root 'state\wrapup-sleep.json'
+        $offerKey = '{0}/{1}' -f $rec.sessionId, $rec.uuid
+        $offered = [ordered]@{}
+        if (Test-Path -LiteralPath $offerFile) {
+            try { ([IO.File]::ReadAllText($offerFile) | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $offered[$_.Name] = [string]$_.Value } } catch { }
+        }
+        if ($offered.Contains($offerKey)) { exit 0 }
+        Write-Log ("猶予の知らせのあと止まった: {0} ({1})" -f $rec.sessionId, $(if ($WrapUpOnly) { 'Stop フック' } else { '巡回' }))
+        if (-not $DryRun) {
+            $offered[$offerKey] = (Get-Date).ToString('o')
+            try {
+                $sd = Split-Path $offerFile
+                if (-not (Test-Path $sd)) { New-Item -ItemType Directory -Path $sd | Out-Null }
+                [IO.File]::WriteAllText($offerFile, ($offered | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
+            } catch { }
+        }
+    }
 
     $resetsAt = $null
     $kind = 'unknown'

@@ -13,7 +13,7 @@
   5. -Action resume|wake で、解除後の動作 (config.json の action) を切り替える。既定は resume (新しいウィンドウで再開する)
      (wake は PC を起こしておくだけ。Claude Code は上限の解除後に止まったターンを自分では続けないので、別の仕組みが再開する場合だけに使う)
   6. -EnableSleepOnLimit で、利用上限で止まったら確認 (既定 120 秒) のうえ Windows をスリープするフックを、
-     ~/.claude/settings.json の StopFailure (matcher: rate_limit) に足す (-DisableSleepOnLimit で外す)
+     ~/.claude/settings.json の StopFailure (matcher: rate_limit) と Stop (上限の手前の猶予の知らせで止まったとき) に足す (-DisableSleepOnLimit で外す)
   管理者権限は不要。
 .EXAMPLE
   pwsh -File install.ps1 -EnableWakeTimers
@@ -215,23 +215,27 @@ if ($EnableSleepOnLimit -or $DisableSleepOnLimit) {
         Copy-Item -LiteralPath $SettingsPath -Destination (Join-Path $stateDir 'settings.json.bak') -Force   # 書き換える前の控え
     }
     if (-not $settings.PSObject.Properties['hooks']) { $settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{}) }
-    # 前に足したもの (sleep-on-limit.ps1 を呼ぶもの) を外してから足す (何度実行しても 1 つ)
-    $groups = @()
-    if ($settings.hooks.PSObject.Properties['StopFailure']) {
-        foreach ($g in @($settings.hooks.StopFailure)) {
-            $rest = @($g.hooks | Where-Object { $_.command -notlike '*sleep-on-limit.ps1*' })
-            if ($rest.Count -gt 0) { $g.hooks = $rest; $groups += $g }
+    # 前に足したもの (sleep-on-limit.ps1 を呼ぶもの) を外してから足す (何度実行しても 1 つ)。
+    # StopFailure (matcher: rate_limit): 上限のエラーで止まったとき。Stop: 上限の手前の猶予の知らせで Claude が自分で止めたとき (即時に確認を出す)
+    $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $shell, (Join-Path $Root 'sleep-on-limit.ps1')
+    foreach ($ev in @('StopFailure', 'Stop')) {
+        $groups = @()
+        if ($settings.hooks.PSObject.Properties[$ev]) {
+            foreach ($g in @($settings.hooks.$ev)) {
+                $rest = @($g.hooks | Where-Object { $_.command -notlike '*sleep-on-limit.ps1*' })
+                if ($rest.Count -gt 0) { $g.hooks = $rest; $groups += $g }
+            }
         }
+        if ($EnableSleepOnLimit) {
+            if ($ev -eq 'StopFailure') { $groups += [pscustomobject]@{ matcher = 'rate_limit'; hooks = @([pscustomobject]@{ type = 'command'; command = $command; timeout = 30 }) } }
+            else { $groups += [pscustomobject]@{ hooks = @([pscustomobject]@{ type = 'command'; command = $command; timeout = 15 }) } }
+        }
+        if ($groups.Count -gt 0) { $settings.hooks | Add-Member -NotePropertyName $ev -NotePropertyValue $groups -Force }
+        elseif ($settings.hooks.PSObject.Properties[$ev]) { $settings.hooks.PSObject.Properties.Remove($ev) }
     }
-    if ($EnableSleepOnLimit) {
-        $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $shell, (Join-Path $Root 'sleep-on-limit.ps1')
-        $groups += [pscustomobject]@{ matcher = 'rate_limit'; hooks = @([pscustomobject]@{ type = 'command'; command = $command; timeout = 30 }) }
-    }
-    if ($groups.Count -gt 0) { $settings.hooks | Add-Member -NotePropertyName StopFailure -NotePropertyValue $groups -Force }
-    elseif ($settings.hooks.PSObject.Properties['StopFailure']) { $settings.hooks.PSObject.Properties.Remove('StopFailure') }
     $dir = Split-Path $SettingsPath
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
     [IO.File]::WriteAllText($SettingsPath, ($settings | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
-    if ($EnableSleepOnLimit) { Write-Host "フック StopFailure (rate_limit) を足しました: $SettingsPath (利用上限で止まったら $($defaults.sleepPromptSeconds) 秒の確認のあとスリープ)" }
-    else { Write-Host "フック StopFailure (sleep-on-limit.ps1) を外しました: $SettingsPath" }
+    if ($EnableSleepOnLimit) { Write-Host "フック StopFailure (rate_limit)・Stop を足しました: $SettingsPath (利用上限で止まったら $($defaults.sleepPromptSeconds) 秒の確認のあとスリープ)" }
+    else { Write-Host "フック StopFailure・Stop (sleep-on-limit.ps1) を外しました: $SettingsPath" }
 }

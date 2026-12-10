@@ -111,7 +111,7 @@ auto-resume.ps1（ログオン時など）
 - 解除まで `sleepMaxHours` より長いときは、画面にも「時間が過ぎてもスリープしない」と出す。人が PC の前にいるのに、何日も先の解除のためにスリープさせない
 - 週の上限 (`seven_day` で始まる種類) は、解除まで数日あるのが普通なので、復帰タスクが登録できていれば `sleepMaxHoursWeekly` (既定 192 時間 = 8 日) で判断する。復帰タスクは解除時刻 (上限の記録の `resetsAt`。例 木曜 08:00) + `marginMinutes` の絶対時刻で登録されるので、何日眠っても解除時刻に起きる。復帰タスクが無ければ `sleepMaxHours` のまま。人が PC の前にいるなら、確認の画面で「キャンセル」する
 - 複数のセッションが同時に上限に当たっても、確認は 1 つ (Mutex)
-- **上限の手前で Claude が自分で止めたとき**: Claude Code は上限の直前に「猶予の知らせ」(`usageLimitNote: wrap_up` の記録) を差し込み、Claude はそれを読んでターンを終える。このときは上限のエラーも StopFailure も出ない。`auto-resume.ps1` の巡回 (10 分ごと) が、知らせのあと `end_turn` で止まり、利用者の入力が続いていないセッション (`Get-WrapUpStop`) を上限で止まったものと同じに扱い、止まってから 30 分以内ならスリープの確認を出す (1 回だけ)。解除時刻は使用率の控え (`usageSnapshotPath`) から取る。取れなければ `fallbackWaitMinutes` 後に試す
+- **上限の手前で Claude が自分で止めたとき**: Claude Code は上限の直前に「猶予の知らせ」(`usageLimitNote: wrap_up` の記録) を差し込み、Claude はそれを読んでターンを終える。このときは上限のエラーも StopFailure も出ない。知らせのあと `end_turn` で止まり、利用者の入力が続いていないセッション (`Get-WrapUpStop`) を上限で止まったものと同じに扱う。すぐに気づくのは Stop フック (`-EnableSleepOnLimit` で足す。`sleep-on-limit.ps1` → `sleep-prompt.ps1 -WrapUpOnly`)。ターンが終わるたびに呼ばれるが、記録の末尾に知らせが無ければすぐ終わる。取りこぼしは `auto-resume.ps1` の巡回 (10 分ごと) が拾い、止まってから 30 分以内なら確認を出す。確認は 1 つの止まり方に 1 回だけ (`state/wrapup-sleep.json`)。解除時刻は使用率の控え (`usageSnapshotPath`) から取る。取れなければ `fallbackWaitMinutes` 後に試す
 - 解除時刻に起こされたあとは、既定の `resume` の動作で、新しいウィンドウで続きから再開する（再開した claude が動いている間はスリープさせない）
 
 ### ファイル（インストール先、既定 `~/.claude/auto-resume-global/`）
@@ -123,7 +123,7 @@ auto-resume.ps1（ログオン時など）
 | `install.ps1` / `uninstall.ps1` | 設定・タスクの登録 / 削除 |
 | `auto-resume.ps1` | 巡回の本体。`-DryRun` で判断だけを表示する。`-NoTask` でタスクを登録・削除しない (試験用) |
 | `keep-awake.ps1` | （`wake`）指定した分だけ PC をスリープさせない。同時に 1 つだけで、後から起動したほうに置き換わる |
-| `sleep-on-limit.ps1` | (任意) Claude Code の StopFailure フック。sleep-prompt.ps1 を起動してすぐ終わる |
+| `sleep-on-limit.ps1` | (任意) Claude Code の StopFailure フック・Stop フック (猶予の知らせで止まったとき)。sleep-prompt.ps1 を起動してすぐ終わる |
 | `sleep-prompt.ps1` | (任意) 上限の記録の確認・復帰タスクの登録・認証の確認・確認の画面・スリープ。`-DryRun` で判断だけをログに書く。`-CheckAuthOnly` で gh / glab の認証だけを確かめる |
 | `resume-session.ps1` | （`resume`）新しいウィンドウの中で claude を再開する。終わるまで PC をスリープさせない |
 | `archive-remote-session.ps1` | （`resume`）前のセッションの Remote Control のセッションを archive する（resume-session.ps1 が裏で起動）。`-DryRun` で、archive する ID と URL だけを表示する |
