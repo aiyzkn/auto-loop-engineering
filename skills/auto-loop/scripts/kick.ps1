@@ -38,7 +38,9 @@
   ほかのセッションが動いている・上限の解除待ちのときは印を残し、次の見回りでやり直す
   終了コード: 0 = 起こした・見送った / 1 = 設定が読めない
 .PARAMETER Trigger
-  起動のきっかけ（ログに書く）。weekly（週の解除時刻）・now（即時実行の印）のときは 6 の間隔を見ない
+  起動のきっかけ（ログに書く）。weekly（週の解除時刻）・now（即時実行の印）のときは 6 の間隔を見ない。
+  省いたとき（タスク AutoLoopKick のログオン・スリープ解除・一定間隔、または手で実行）は、直近の復帰・ログオンの時刻から
+  wake / logon / interval / unknown を推定してログに書く（Get-KickTriggerGuess。PC の状況の triggerGuess にも載せる）
 .PARAMETER DryRun
   判断だけを表示する（起こさない・記録を書かない・kick.enabled を見ない）
 .PARAMETER Force
@@ -193,6 +195,14 @@ if ($Trigger -eq 'now') {
 
 # 1. 有効か
 if ($Trigger) { Write-LoopLog 'kick' "起動のきっかけ: $Trigger$(if ($script:request) { "（$($script:request.by) が $($script:request.requestedAt) に依頼$(if ($script:request.task) { "、タスク $($script:request.task)" })）" })" }
+else {
+    # -Trigger なし = タスク AutoLoopKick（ログオン・スリープ解除・一定間隔）か手で実行。どれかは渡されないので、復帰・ログオンの時刻から推定して書く
+    $facts = if ($SkipSystemChecks) { [pscustomobject]@{ WokeAt = $null; LogonAt = $null } } else { Get-KickTriggerFacts }
+    $guess = Get-KickTriggerGuess -WokeAt $facts.WokeAt -LogonAt $facts.LogonAt -IntervalMinutes ([int]$kick.intervalMinutes)
+    $script:pcStatus.triggerGuess = $guess.Trigger
+    Write-LoopLog 'kick' "起動のきっかけ: $($guess.Trigger)（$($guess.Note)）"
+    if ($DryRun) { Write-Output "INFO 起動のきっかけ: $($guess.Trigger)（$($guess.Note)）" }
+}
 if (-not $kick.enabled -and -not $DryRun -and -not $Force) { Skip 'kick.enabled が false（install.ps1 -EnableKick で有効にする）' }
 
 # 2. auto-resume-global
