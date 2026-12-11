@@ -95,18 +95,21 @@ Write-Host "auto-loop: 起動時・スリープ解除時の確認で、セッシ
 if ($kick.idleCloseMinutes -gt 0) { Write-Host "記録が $($kick.idleCloseMinutes) 分のあいだ書かれなければ、このセッションを終わらせます（状態はタスクファイルに残ります）" -ForegroundColor DarkGray }
 
 $prompt = [string]$kick.prompt
+# 指示は短くする。人が見ていないときの決まり（承認が要る操作は書いて待つ・区切りごとに記録・やることが無くなったら止まる）は
+# next.md の「人が見ていないとき」、Chrome の確かめ方は start.md の 4 にある。ここには、この起動に固有のことだけを書く
 if (-not $prompt) {
-    $prompt = 'auto-loop の自動起動です（起動時・スリープ解除時）。auto-loop スキルの next（/auto-loop next）を実行してください。人が見ていない前提で進め、承認が要る操作は行わず、タスクファイルの「承認が要る操作」「利用者への質問と回答」に書いて待ってください。区切りごとに状態を記録し、やることが無くなったら、何をしたかを 1〜2 文で述べて止まってください。'
-    if ($Kind -eq 'idle') { $prompt += ' 事前の確認では、着手できる通常のタスクはありませんでした。手が空いたときの作業（指令リポジトリの AGENTS.md 7.5）を 1 件だけ、小さな範囲で行ってください。' }
+    $prompt = 'auto-loop の自動起動です。/auto-loop next を、人が見ていない前提（next.md の「人が見ていないとき」）で実行してください。'
+    if ($Kind -eq 'idle') { $prompt += ' 着手できる通常のタスクはありません。手が空いたときの作業（AGENTS.md 7.5）を 1 件だけ行ってください。' }
 }
 if ($Task) {
-    $prompt += " 利用者がダッシュボードから、タスク $Task の即時実行を頼みました。next の優先度の判定（7.1）より先に、このタスクを再開（自分が担当中なら /auto-loop resume）または着手（/auto-loop start $Task）してください。緊急（priority: urgent）のタスクがあるときと、承認の境界（policy.md）は、いつもどおりです。"
+    $prompt += " ダッシュボードからタスク $Task の即時実行の依頼があります。優先度の判定より先に、このタスクを再開・着手してください（緊急と承認の境界はいつもどおり）。"
 }
 if ($Chrome -eq 'on') {
-    $prompt += " このセッションは Claude in Chrome を有効にして起動しました（Chrome が要るタスク: $ChromeTasks）。chrome: true のタスクに着手・再開する前に、Chrome のツール（tabs_context_mcp）でつながるかを確かめ、つながらなければ、そのタスクを status: waiting・wait: command にして「Chrome を起動し、拡張機能が Claude Code につながる状態にしてください」と質問に書いて待ってください（AGENTS.md「3. タスクの状態と担当」の chrome）。"
+    $prompt += " Claude in Chrome を有効にして起動しました（Chrome が要るタスク: $ChromeTasks）。"
 }
 elseif ($Chrome -eq 'off') {
-    $prompt += ' このセッションは Claude in Chrome を無効にして起動しました。chrome: true のタスクには着手・再開せず、次の自動起動に任せてください。'
+    # AGENTS.md「Chrome が要るタスク」が、この一句で Chrome を無効にしたセッションを見分ける
+    $prompt += ' Claude in Chrome を無効にして起動しました（chrome: true のタスクは次の自動起動に任せる）。'
 }
 $claudeArgs = @('--session-id', $SessionId)
 if ($Chrome -eq 'on') { $claudeArgs += '--chrome' } elseif ($Chrome -eq 'off') { $claudeArgs += '--no-chrome' }
