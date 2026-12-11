@@ -7,6 +7,8 @@
     1. kick.enabled が true で、kick.pollMinutes が 0 より大きい（-DryRun では見ない）
     1a. 作業中のセッションがあれば、hold-awake.ps1 を（見回りの間隔 × 2 + 2）分ぶん起動し直し、PC のスリープを止める（kick.holdAwake）
     1a2. 直近のスリープ（入った時刻・理由・復帰）をイベント ログから読み、新しければ PC の状況の lastSleep とログ（[sleep]）に書く（kick.recordSleep）
+    1a3. 確認の復帰のタスク AutoLoopKickCheck を次の時刻に合わせ（Sync-CheckWakeTask）、PC を起こすタスクのうち次に動くもの（nextWake）を PC の状況に書く。
+       スリープの予定・入った印（sleepState。sleep-prompt.ps1 が pc-sleep-note.ps1 で書く）が古ければ消す（見回りが動いている = 起きている）
     1b. 利用率（ステータスラインが書いた state/usage.json）の % か解除時刻が、PC の状況（state/pcs/<agentId>.json の usage）と違えば、
        usage だけを書き換えて push する（Update-PcUsage。kick.ps1 の判断を待たずに、ダッシュボードに今の値を届ける）
     1c. この PC で手を動かしているセッションが担当しているタスク（進行中の印。Get-RunningTasks）が、PC の状況の running と違えば、
@@ -70,6 +72,17 @@ if ($kick.recordSleep -and -not $SkipSystemChecks) {
         else { Write-LoopLog 'sleep' "$line（PC の状況: $($sr.Result)）" }
     }
     elseif ($sr.Result -like 'failed*') { Write-LoopLog 'kick-poll' "スリープの記録に失敗: $($sr.Result)" }
+}
+
+# 1a3. 確認の復帰のタスク（AutoLoopKickCheck）を次の時刻に合わせ（kick.ps1 と同じ。登録済みの時刻と同じなら何もしない）、
+#      PC を起こすタスクのうち次に動くもの（nextWake）と、古くなったスリープの予定・入った印（sleepState。起きているので消す）を PC の状況に反映する
+if (-not $SkipSystemChecks) {
+    $cw = try { Sync-CheckWakeTask -Kick $kick -KickScript (Join-Path $PSScriptRoot 'kick.ps1') -NoWrite:$DryRun } catch { [pscustomobject]@{ At = $null; Blocked = $null; Result = "failed: $($_.Exception.Message)" } }
+    if ($DryRun) { Write-Output "INFO 確認の復帰: $(if ($cw.At) { "次 $($cw.At.ToString('MM/dd HH:mm'))" } else { 'なし' })（$($cw.Result)）" }
+    elseif ($cw.Result -in @('registered', 'removed') -or $cw.Result -like 'failed*') { Write-LoopLog 'kick-poll' "確認の復帰のタスク AutoLoopKickCheck: $($cw.Result)$(if ($cw.At) { "（次 $($cw.At.ToString('MM/dd HH:mm'))）" })" }
+    $pw = try { Update-PcPower $cfg -Set @{ nextWake = (Get-NextWakeInfo) } -ClearStale -NoWrite:$DryRun } catch { "failed: $($_.Exception.Message)" }
+    if ($DryRun) { Write-Output "INFO 次の復帰・スリープの印: $pw" }
+    elseif ($pw -like 'written-local*' -or $pw -like 'failed*') { Write-LoopLog 'kick-poll' "次の復帰・スリープの印を PC の状況に反映: $pw" }
 }
 
 # 2. 先頭のコミットが変わったか

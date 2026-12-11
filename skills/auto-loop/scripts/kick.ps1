@@ -29,6 +29,10 @@
   PC の状況には、直近 7 日の上限の窓（limits: 種類 five_hour / seven_day・推定の開始・解除時刻・当たったか）も載せる（セッションの記録と、ステータスラインが見た窓 state/usage-windows.json から。state/kick-limits.json に前回の結果を残し、記録は差分だけ読む）。
   利用率（usage: fiveHour / sevenDay の usedPercentage・resetsAt と capturedAt。statusline-usage.ps1 が書いた state/usage.json。install.ps1 -CaptureUsage）と、
   次の復帰（nextWakeAt: 復帰タスクの次の実行 / limitResetAt: セッションの記録の上限の解除）も、見送りの判断より前に調べて載せる。
+  確認の復帰（kick.checkWakeTimes。既定 1 日 4 回）: タスク AutoLoopKickCheck（PC を起こす。1 回だけのトリガー）を、次の時刻に登録し直す（2b のあと。
+  上限の解除待ち〈記録の上限・利用率 100% の窓〉なら、その解除より後の時刻にする。Sync-CheckWakeTask）。Windows のアイドルのスリープなど、
+  復帰のタスクが無いまま眠ったときの取りこぼしを拾う。やることが無ければ起こさないので、PC は Windows の無人のスリープでまた眠る。
+  PC の状況の nextWake には、PC を起こすタスクのうち次に動くもの（Get-NextWakeInfo）を載せる。
   即時実行（-Trigger now）: ダッシュボードの「いま実行」「このタスクを実行」が指令リポジトリに書いた印（state/kick/<agentId>.json。
   requestedAt・by・task（任意））を読んで起こす。kick-poll.ps1 が kick.pollMinutes 分ごとに見に行き、印があれば -Trigger now で呼ぶ。
   6 の間隔は見ない。task があれば、そのタスクを再開・着手するよう指示して起こす（7 の「やること」が無くても起こす）。
@@ -38,7 +42,7 @@
   ほかのセッションが動いている・上限の解除待ちのときは印を残し、次の見回りでやり直す
   終了コード: 0 = 起こした・見送った / 1 = 設定が読めない
 .PARAMETER Trigger
-  起動のきっかけ（ログに書く）。weekly（週の解除時刻）・now（即時実行の印）のときは 6 の間隔を見ない。
+  起動のきっかけ（ログに書く）。weekly（週の解除時刻）・now（即時実行の印）・check（確認の復帰。タスク AutoLoopKickCheck）のときは 6 の間隔を見ない。
   省いたとき（タスク AutoLoopKick のログオン・スリープ解除・一定間隔、または手で実行）は、直近の復帰・ログオンの時刻から
   wake / logon / interval / unknown を推定してログに書く（Get-KickTriggerGuess。PC の状況の triggerGuess にも載せる）
 .PARAMETER DryRun
@@ -54,7 +58,7 @@ param(
     [switch]$DryRun,
     [switch]$Force,
     [switch]$SkipSystemChecks,
-    [ValidateSet('', 'weekly', 'now')][string]$Trigger = ''
+    [ValidateSet('', 'weekly', 'now', 'check')][string]$Trigger = ''
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'lib/AutoLoop.psm1') -Force
@@ -232,6 +236,17 @@ if (-not $Force) {
 }
 if ($DryRun) { Write-Output "INFO 次の復帰: $(if ($wakeAt) { "復帰タスク $($wakeAt.ToString('MM/dd HH:mm'))" } elseif ($limit) { "記録の上限の解除 $($limit.ResetAt.ToString('MM/dd HH:mm'))" } else { 'なし（上限の解除待ちは無い）' })" }
 
+# 2c. 確認の復帰のタスク（AutoLoopKickCheck）を次の時刻に合わせ、PC を起こすタスクのうち次に動くものを PC の状況に載せる（失敗しても判断は続ける）
+try {
+    $blockedBy = if ($limit) { $limit.ResetAt } else { $null }
+    $cw = Sync-CheckWakeTask -Kick $kick -KickScript $PSCommandPath -BlockedUntil $blockedBy -NoWrite:$DryRun -SkipSystemChecks:$SkipSystemChecks
+    if ($DryRun) { Write-Output "INFO 確認の復帰: $(if ($cw.At) { "次 $($cw.At.ToString('MM/dd HH:mm'))$(if ($cw.Blocked) { "（上限の解除 $(([datetime]$cw.Blocked).ToString('MM/dd HH:mm')) までは飛ばす）" })" } else { 'なし（kick.checkWakeTimes が空）' })" }
+    elseif ($cw.Result -eq 'registered' -or $cw.Result -eq 'removed') { Write-LoopLog 'kick' "確認の復帰のタスク AutoLoopKickCheck: $($cw.Result)$(if ($cw.At) { "（次 $($cw.At.ToString('MM/dd HH:mm'))$(if ($cw.Blocked) { "。上限の解除 $(([datetime]$cw.Blocked).ToString('MM/dd HH:mm')) までは飛ばす" })）" })" }
+    elseif ($cw.Result -like 'failed*') { Write-LoopLog 'kick' "確認の復帰のタスクを合わせられなかった: $($cw.Result)" }
+    if (-not $SkipSystemChecks) { $nw = Get-NextWakeInfo; $script:pcStatus.nextWake = $nw }
+}
+catch { Write-LoopLog 'kick' "確認の復帰のタスクを合わせられなかった: $($_.Exception.Message)" }
+
 # 2a. auto-resume-global が再開したセッション（state/running/<ID>.json の印）に、判断待ち・完了で終わらせる見張りを付ける。
 #     自動起動のセッションには kick-session.ps1 が付ける。auto-loop のタスクに触れていない再開のセッションは、見張りが終わらせない
 if ($kick.settledCloseMinutes -gt 0 -and $kick.settledCloseResumed -and ($IsWindows -or $DryRun)) {
@@ -308,7 +323,7 @@ if (Test-Path -LiteralPath $histFile) {
 }
 $script:pcStatus.lastLaunchedAt = $hist.lastLaunchedAt; $script:pcStatus.lastKind = $hist.lastKind
 $since = Get-HoursSince $hist.lastLaunchedAt
-if (-not $Force -and $Trigger -notin @('weekly', 'now') -and $null -ne $since -and $since -lt [double]$kick.minIntervalHours) {
+if (-not $Force -and $Trigger -notin @('weekly', 'now', 'check') -and $null -ne $since -and $since -lt [double]$kick.minIntervalHours) {
     Skip ("前に起こしてから {0:0.0} 時間（kick.minIntervalHours = {1}）" -f $since, $kick.minIntervalHours)
 }
 

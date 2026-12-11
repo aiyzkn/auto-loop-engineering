@@ -13,7 +13,9 @@
     AutoLoopKickWeekly も登録する。解除時刻が変わったら kick.ps1 が登録し直す
     kick.pollMinutes（既定 3）が 0 より大きければ、その分ごとにダッシュボードの即時実行の印を見に行くタスク AutoLoopKickPoll（kick-poll.ps1）も登録する
     -KickPollMinutes <分>: 見に行く間隔（kick.pollMinutes。0 で止める。省くと設定のまま）
-  - -DisableKick: タスク AutoLoopKick・AutoLoopKickWeekly・AutoLoopKickPoll を消し、kick.enabled を false にする
+    kick.checkWakeTimes（既定 '03:00,09:00,15:00,21:00'）が空でなければ、その次の時刻に PC を起こして kick.ps1 を動かすタスク AutoLoopKickCheck（確認の復帰）も登録する。
+    次の時刻は kick.ps1・kick-poll.ps1 が登録し直す（上限を使い切っている間は、解除より後の時刻にする）
+  - -DisableKick: タスク AutoLoopKick・AutoLoopKickWeekly・AutoLoopKickPoll・AutoLoopKickCheck を消し、kick.enabled を false にする
   - -CaptureUsage: ~/.claude/settings.json の statusLine.command を statusline-usage.ps1 に置き換え、元のコマンドを config.json の
     usage.statusLineCommand に控える（表示は元のコマンドのまま）。ステータスラインの JSON の利用率（5 時間・週）が state/usage.json に書かれ、
     kick.ps1 が PC の状況に載せる（ダッシュボードの PC の表）。settings.json の控えを state/ に取る。グローバルの設定の書き換えなので、利用者の承認のうえで行う
@@ -163,9 +165,10 @@ if ($EnableKick -or $DisableKick) {
     $kickTask = 'AutoLoopKick'
     $weeklyTask = 'AutoLoopKickWeekly'
     $pollTask = 'AutoLoopKickPoll'
+    $checkTask = 'AutoLoopKickCheck'
     if (-not $IsWindows) { Write-Output '自動起動: Windows 専用。タスクは登録しない' }
     elseif ($DisableKick) {
-        foreach ($tn in @($kickTask, $weeklyTask, $pollTask)) {
+        foreach ($tn in @($kickTask, $weeklyTask, $pollTask, $checkTask)) {
             if (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue) {
                 Unregister-ScheduledTask -TaskName $tn -Confirm:$false
                 Write-Output "自動起動: タスク $tn を消した（kick.enabled = false）"
@@ -213,6 +216,11 @@ if ($EnableKick -or $DisableKick) {
             Unregister-ScheduledTask -TaskName $pollTask -Confirm:$false
             Write-Output "自動起動: kick.pollMinutes が 0 なので、タスク $pollTask を消した"
         }
+        # 確認の復帰（kick.checkWakeTimes の次の時刻に PC を起こす。1 回だけのトリガーを、kick.ps1・kick-poll.ps1 が登録し直す）
+        $kcOn = [pscustomobject]@{}; foreach ($p in $kc.PSObject.Properties) { $kcOn | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
+        $kcOn.enabled = $true
+        $cw = Sync-CheckWakeTask -Kick $kcOn -KickScript $kickScript
+        Write-Output "自動起動: 確認の復帰のタスク ${checkTask}: $($cw.Result)$(if ($cw.At) { "（次 $($cw.At.ToString('MM/dd HH:mm'))。時刻 kick.checkWakeTimes = $($kc.checkWakeTimes)。PC を起こす）" } else { '（kick.checkWakeTimes が空）' })"
         if (-not (Test-Path -LiteralPath (Join-Path $arHome 'config.json'))) { Write-Output '  → auto-resume-global が導入されていない。導入されるまで、kick.ps1 は何もしない（見送りの理由はログに残る）' }
         Write-Output '  → 判断だけを見る: kick.ps1 -DryRun　止める: install.ps1 -NoCopy -DisableKick'
     }

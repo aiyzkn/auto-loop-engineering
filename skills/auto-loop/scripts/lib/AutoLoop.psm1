@@ -540,6 +540,7 @@ function Get-KickConfig {
         recordSleep          = $true    # 見回りのとき、直近のスリープ（入った時刻・理由・復帰）を Windows のイベント ログから読み、PC の状況の lastSleep とログに書く
         weeklyAtReset        = $true    # 週の上限の解除時刻（の 6 分後）に、毎週 PC を起こして kick.ps1 を起動する（タスク AutoLoopKickWeekly）
         weeklyResetAt        = ''       # 週の解除の曜日・時刻を手で決める（例 'Thu 08:00'）。空なら、セッションの記録の週の上限の resetsAt から取る
+        checkWakeTimes       = '03:00,09:00,15:00,21:00'   # 確認の復帰: この時刻に PC を起こして kick.ps1 を動かす（タスク AutoLoopKickCheck。空なら使わない）。使い切った上限（利用率 100%）の解除までの時刻は飛ばす
         statusEveryMinutes   = 60       # PC の状況（指令リポジトリの state/pcs/<ID>.json）を、中身が変わらなくてもこの分ごとに書き直す（0 なら書かない）
         permissionMode       = 'auto'   # 起こすセッションの権限モード
         remoteControl        = $true    # --remote-control つきで起こす
@@ -952,10 +953,11 @@ function Get-NextWeeklySlot {
 #   Kind 'main'  : AutoLoopKick。ログオン時・スリープ復帰時の 3 分後。IntervalMinutes > 0 なら、その分ごとにも
 #   Kind 'weekly': AutoLoopKickWeekly。WeeklyAt の曜日・時刻に毎週。PC を起こす（WakeToRun）
 #   Kind 'poll'  : AutoLoopKickPoll。IntervalMinutes 分ごとに kick-poll.ps1（KickScript に渡す）。PC は起こさない
+#   Kind 'check' : AutoLoopKickCheck。At に 1 回だけ。PC を起こす（WakeToRun）。-Trigger check。次の時刻は Sync-CheckWakeTask が登録し直す
 function New-KickTaskXml {
-    param([ValidateSet('main', 'weekly', 'poll')][string]$Kind, [string]$KickScript, [string]$Shell, [string]$User, [int]$IntervalMinutes = 0, [datetime]$WeeklyAt)
+    param([ValidateSet('main', 'weekly', 'poll', 'check')][string]$Kind, [string]$KickScript, [string]$Shell, [string]$User, [int]$IntervalMinutes = 0, [datetime]$WeeklyAt, [datetime]$At)
     $esc = { param($s) [Security.SecurityElement]::Escape([string]$s) }
-    $trigger = if ($Kind -eq 'weekly') { 'weekly' } else { '' }
+    $trigger = if ($Kind -in @('weekly', 'check')) { $Kind } else { '' }
     $argsText = "--headless `"$Shell`" -NoProfile -ExecutionPolicy Bypass -File `"$KickScript`"$(if ($trigger) { " -Trigger $trigger" })"
     $u = & $esc $User
     $triggers = ''
@@ -999,6 +1001,16 @@ function New-KickTaskXml {
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
       <StartBoundary>$start</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+"@
+    }
+    elseif ($Kind -eq 'check') {
+        $desc = "auto-loop: 確認の復帰。この時刻に PC を起こし、やることがあれば Claude Code のセッションを起こす（無ければ何もせず、PC は Windows の設定どおりまた眠る）。次の時刻は kick.ps1・kick-poll.ps1 が登録し直す ($KickScript)"
+        $wake = 'true'
+        $triggers = @"
+    <TimeTrigger>
+      <StartBoundary>$($At.ToString('yyyy-MM-ddTHH:mm:00'))</StartBoundary>
       <Enabled>true</Enabled>
     </TimeTrigger>
 "@
@@ -1091,7 +1103,7 @@ function Resolve-WeeklyReset {
 #   引き継がないと、書き直すたびに lastSleep が消え、次の見回りが同じスリープを書き直して、そのときの usage を usageBefore に写してしまう（20261210-sleep-usage-before）
 # このファイルだけをコミットし（ほかのセッションの書きかけを巻き込まない）、作業ツリーにほかの変更が無いときだけ push する。
 # 認証情報・パス・セッションの中身は書かない。戻り値: 'written-pushed' / 'written-local' / 'unchanged' / 'off' / 'failed: …'
-$script:PcStatusCarryKeys = @('lastSleep', 'running', 'lastRequest')
+$script:PcStatusCarryKeys = @('lastSleep', 'running', 'lastRequest', 'sleepState', 'nextWake')
 
 function Write-PcStatus {
     param($Config, [hashtable]$Status, [double]$EveryMinutes = 60)
@@ -2213,5 +2225,159 @@ function Format-SleepRecord {
     if ($Rec.Contains('usageBeforeText') -and $Rec.usageBeforeText) { $line += "。直前の利用率: $($Rec.usageBeforeText)" }
     return $line
 }
+
+# ---- 確認の復帰（1 日に数回 PC を起こして kick.ps1 を動かす。20261211-troubleshooting-waking） ----
+# Windows のアイドルのスリープなど、復帰のタスクが登録されないまま眠ったときの取りこぼしを拾う。
+# タスク AutoLoopKickCheck（WakeToRun。1 回だけのトリガー）を、次の時刻に登録し直し続ける（kick.ps1 と kick-poll.ps1 が呼ぶ）。
+# やることが無ければ何もしないので、PC は Windows の無人のスリープ（復帰の後の約 2 分）でまた眠る
+
+# 'HH:mm,HH:mm,…' を読んで、Now より後の最初の時刻を返す。BlockedUntil（上限の解除時刻）より前の時刻は飛ばす。時刻が 1 つも読めなければ $null
+function Get-CheckWakeSlot {
+    param([string]$Times, [datetime]$Now = (Get-Date), $BlockedUntil = $null)
+    $slots = @(([string]$Times -split '[,\s、]+') | Where-Object { $_ -match '^\d{1,2}:\d{2}$' } | ForEach-Object {
+            $h, $m = $_ -split ':'
+            if ([int]$h -lt 24 -and [int]$m -lt 60) { [timespan]::new([int]$h, [int]$m, 0) }
+        } | Sort-Object -Unique)
+    if ($slots.Count -eq 0) { return $null }
+    $from = $Now
+    if ($null -ne $BlockedUntil -and ([datetime]$BlockedUntil) -gt $from) { $from = [datetime]$BlockedUntil }
+    for ($d = 0; $d -le 8; $d++) {
+        foreach ($s in $slots) {
+            $t = $from.Date.AddDays($d).Add($s)
+            if ($t -gt $from) { return $t }
+        }
+    }
+    return $null
+}
+
+# 利用率（Read-UsageSnapshot の戻り）で、使い切った窓（usedPercentage が 100 以上）のうち、解除がまだ先のものの最も遅い解除時刻。無ければ $null。
+# 週の上限に当たったまま途中で起こしても意味がないので、確認の復帰はこの時刻まで飛ばす
+function Get-UsageBlockedUntil {
+    param($Usage, [datetime]$Now = (Get-Date))
+    if ($null -eq $Usage) { return $null }
+    $until = $null
+    foreach ($k in @('fiveHour', 'sevenDay')) {
+        $w = $Usage[$k]
+        if ($null -eq $w -or $null -eq $w['usedPercentage'] -or -not $w['resetsAt']) { continue }
+        if ([double]$w['usedPercentage'] -lt 100) { continue }
+        try { $r = ([datetimeoffset]::Parse([string]$w['resetsAt'], [Globalization.CultureInfo]::InvariantCulture)).LocalDateTime } catch { continue }
+        if ($r -gt $Now -and (-not $until -or $r -gt $until)) { $until = $r }
+    }
+    return $until
+}
+
+# タスク AutoLoopKickCheck を、次の確認の時刻に合わせる。登録してある時刻（state/kick-check.json の taskAt）と同じなら何もしない。
+# kick.checkWakeTimes が空ならタスクを消す。BlockedUntil は呼び手が渡す上限の解除時刻（kick.ps1 は記録の上限も渡す）。利用率の使い切りはここで見る。
+# 戻り値: [pscustomobject]@{ At = 次の時刻（$null なら無し）; Blocked = 飛ばした先の時刻; Result = 'registered' / 'unchanged' / 'removed' / 'off' / 'dry' / 'failed: …' }
+function Sync-CheckWakeTask {
+    param($Kick, [string]$KickScript, $BlockedUntil = $null, [switch]$NoWrite, [switch]$SkipSystemChecks, [datetime]$Now = (Get-Date))
+    $name = 'AutoLoopKickCheck'
+    $file = Join-Path (Get-LoopHome) 'state/kick-check.json'
+    $prev = ''; $prevBlocked = $null
+    if (Test-Path -LiteralPath $file) {
+        try {
+            $st = [IO.File]::ReadAllText($file, $script:Utf8NoBom) | ConvertFrom-Json
+            $prev = ConvertTo-IsoText $st.taskAt
+            if ($st.blockedUntil) { $prevBlocked = ([datetimeoffset]::Parse((ConvertTo-IsoText $st.blockedUntil), [Globalization.CultureInfo]::InvariantCulture)).LocalDateTime }
+        }
+        catch { }
+    }
+    # 解除待ちの時刻: 呼び手が渡したもの（kick.ps1 は記録の上限）・利用率の使い切り・前に決めたもの（まだ先なら。見回りが記録を読まずに呼んでも、前の判断を崩さない）の最も遅いもの
+    $blocked = $null
+    foreach ($c in @($BlockedUntil, (Get-UsageBlockedUntil (Read-UsageSnapshot) -Now $Now), $prevBlocked)) {
+        if ($null -ne $c -and ([datetime]$c) -gt $Now -and (-not $blocked -or ([datetime]$c) -gt $blocked)) { $blocked = [datetime]$c }
+    }
+    $at = Get-CheckWakeSlot -Times ([string]$Kick.checkWakeTimes) -Now $Now -BlockedUntil $blocked
+    $res = { param($r) [pscustomobject]@{ At = $at; Blocked = $blocked; Result = $r } }
+    $atIso = if ($at) { $at.ToString('yyyy-MM-ddTHH:mm:sszzz') } else { '' }
+    if ($NoWrite) { return (& $res 'dry') }
+    if (-not $IsWindows -or $SkipSystemChecks) { return (& $res 'off') }
+    $exists = [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)
+    try {
+        if (-not $at -or -not $Kick.enabled) {
+            if ($exists) { Unregister-ScheduledTask -TaskName $name -Confirm:$false; Write-LoopText $file (([pscustomobject]@{ taskAt = '' }) | ConvertTo-Json); return (& $res 'removed') }
+            return (& $res 'off')
+        }
+        if ($exists -and $prev -eq $atIso) { return (& $res 'unchanged') }
+        $shell = (Get-Process -Id $PID).Path
+        $xml = New-KickTaskXml -Kind check -KickScript $KickScript -Shell $shell -User "$env:USERDOMAIN\$env:USERNAME" -At $at
+        Register-ScheduledTask -TaskName $name -Xml $xml -Force | Out-Null
+        New-Item -ItemType Directory -Force (Split-Path -Parent $file) | Out-Null
+        Write-LoopText $file (([pscustomobject]@{ taskAt = $atIso; blockedUntil = $(if ($blocked) { ([datetime]$blocked).ToString('yyyy-MM-ddTHH:mm:sszzz') } else { '' }) }) | ConvertTo-Json)
+        return (& $res 'registered')
+    }
+    catch { return (& $res "failed: $($_.Exception.Message)") }
+}
+
+# PC を起こすタスク（ClaudeAutoResumeGlobal-Wake・AutoLoopKickWeekly・AutoLoopKickCheck）のうち、次に動くもの。
+# 戻り値: [ordered]@{ at = ISO; task = タスク名 }。無い・Windows 以外なら $null
+function Get-NextWakeInfo {
+    param([datetime]$Now = (Get-Date))
+    if (-not $IsWindows) { return $null }
+    $best = $null
+    foreach ($n in @('ClaudeAutoResumeGlobal-Wake', 'AutoLoopKickWeekly', 'AutoLoopKickCheck')) {
+        try {
+            $t = Get-ScheduledTask -TaskName $n -ErrorAction Stop
+            if ($t.State -eq 'Disabled' -or -not $t.Settings.WakeToRun) { continue }
+            $i = Get-ScheduledTaskInfo -TaskName $n -ErrorAction Stop
+            if ($i.NextRunTime -and $i.NextRunTime -gt $Now -and (-not $best -or $i.NextRunTime -lt $best.At)) { $best = [pscustomobject]@{ At = $i.NextRunTime; Task = $n } }
+        }
+        catch { }
+    }
+    if (-not $best) { return $null }
+    return [ordered]@{ at = $best.At.ToString('yyyy-MM-ddTHH:mm:sszzz'); task = $best.Task }
+}
+
+# PC の状況の sleepState（スリープに入る予定・入った時刻。sleep-prompt.ps1 が pc-sleep-note.ps1 で書く）が、もう古いか。
+# 見回り（kick-poll.ps1）が動いている = PC は起きているので、入った（sleeping）・予定（pending）の時刻から Minutes 分より後なら古い
+function Test-SleepStateStale {
+    param($State, [datetime]$Now = (Get-Date), [double]$Minutes = 3)
+    if ($null -eq $State) { return $false }
+    $at = [string]$State['since']
+    if (-not $at) { $at = [string]$State['plannedAt'] }
+    if (-not $at) { return $true }
+    try { return (([datetimeoffset]::Parse($at, [Globalization.CultureInfo]::InvariantCulture)).LocalDateTime.AddMinutes($Minutes) -lt $Now) } catch { return $true }
+}
+
+# PC の状況の電源の項目を書き換える。Set: 書き換えるキーと値（値が $null ならキーを消す）。ClearStale: 古い sleepState を消す。
+# 変わったときだけ、このファイルだけをコミットし、ほかの変更が無ければ push する（-NoPush なら push しない。-PushTimeoutSeconds は使わない）。
+# 戻り値: 'written-pushed' / 'written-local…' / 'unchanged' / 'no-status' / 'changed（書かない）' / 'failed: …'
+function Update-PcPower {
+    param($Config, [hashtable]$Set = @{}, [switch]$ClearStale, [switch]$KeepSleeping, [switch]$NoWrite, [switch]$NoPush, [datetime]$Now = (Get-Date))
+    $repo = [string]$Config.controlRepoPath
+    if (-not $repo -or -not (Test-Path -LiteralPath $repo)) { return 'failed: 指令リポジトリが無い' }
+    $id = [string]$Config.agentId
+    $rel = "state/pcs/$id.json"
+    $file = Join-Path $repo $rel
+    if (-not (Test-Path -LiteralPath $file)) { return 'no-status' }
+    $lock = $null
+    try {
+        if (-not $NoWrite) { $lock = Enter-ControlLock $Config }
+        try { $doc = Read-JsonKeepText ([IO.File]::ReadAllText($file, $script:Utf8NoBom)) } catch { return "failed: 状況のファイルが読めない（$($_.Exception.Message)）" }
+        if ($doc -isnot [Newtonsoft.Json.Linq.JObject]) { return 'failed: 状況のファイルがオブジェクトでない' }
+        $before = $doc.ToString([Newtonsoft.Json.Formatting]::None)
+        foreach ($k in $Set.Keys) {
+            # KeepSleeping: 入った印（sleeping。新しいもの）を、後から届いた予定（pending）で上書きしない（確認の画面の「今すぐスリープ」で、2 つの書き込みが前後したとき）
+            if ($k -eq 'sleepState' -and $KeepSleeping -and $doc['sleepState'] -is [Newtonsoft.Json.Linq.JObject] -and [string]$doc['sleepState']['state'] -eq 'sleeping' -and -not (Test-SleepStateStale $doc['sleepState'] -Now $Now)) { continue }
+            if ($null -eq $Set[$k]) { [void]$doc.Remove($k) }
+            else { $doc[$k] = Read-JsonKeepText (([pscustomobject]$Set[$k]) | ConvertTo-Json -Depth 4) }
+        }
+        if ($ClearStale -and -not $Set.ContainsKey('sleepState') -and $doc['sleepState'] -is [Newtonsoft.Json.Linq.JObject] -and (Test-SleepStateStale $doc['sleepState'] -Now $Now)) { [void]$doc.Remove('sleepState') }
+        if ($doc.ToString([Newtonsoft.Json.Formatting]::None) -eq $before) { return 'unchanged' }
+        if ($NoWrite) { return 'changed（書かない）' }
+        $text = $doc.ToString([Newtonsoft.Json.Formatting]::Indented) -replace "`r`n", "`n"
+        Write-LoopText $file ($text + "`n")
+        Invoke-Git $repo @('add', '--', $rel) | Out-Null
+        $c = Invoke-Git $repo @('commit', '-m', "[$id] pc-power", '--', $rel)
+        if ($c.Code -ne 0) { return "failed: commit $($c.Text.Trim())" }
+    }
+    catch { return "failed: $($_.Exception.Message)" }
+    finally { if ($lock) { Exit-ControlLock $lock } }
+    if ($NoPush) { return 'written-local' }
+    if ((Invoke-Git $repo @('status', '--porcelain')).Text.Trim()) { return 'written-local' }
+    $r = Sync-ControlRepo $Config -Message "[$id] pc-power"
+    if ($r.Ok) { return 'written-pushed' } else { return "written-local（push できなかった: $($r.Reason)）" }
+}
+
 
 Export-ModuleMember -Function *
