@@ -2101,6 +2101,34 @@ function Get-LastSleepRecord {
     }
 }
 
+# 自動起動のタスク AutoLoopKick は、ログオン・スリープ解除・一定間隔の 3 つのトリガーで同じ kick.ps1 を（-Trigger なしで）呼ぶ。
+# タスクスケジューラはどのトリガーで動いたかを渡さないので、直近の復帰とログオンの時刻から推定する（20261211-kick-trigger-log）。
+#   どちらのトリガーも 3 分の遅れ（PT3M）で動くので、WindowMinutes（既定 10 分）の内に復帰・ログオンがあれば、それと見る。復帰を先に見る
+#   どちらでもなく、間隔（IntervalMinutes）が設定されていれば interval。それも無ければ unknown
+# 戻り値: [pscustomobject]@{ Trigger = 'wake' / 'logon' / 'interval' / 'unknown'; Note = ログに書く根拠 }
+function Get-KickTriggerGuess {
+    param([datetime]$Now = (Get-Date), $WokeAt = $null, $LogonAt = $null, [int]$IntervalMinutes = 0, [int]$WindowMinutes = 10)
+    $within = { param($t) $null -ne $t -and ([datetime]$t) -le $Now.AddMinutes(1) -and ($Now - [datetime]$t).TotalMinutes -le $WindowMinutes }
+    $fmt = { param($t) if ($null -eq $t) { 'なし' } else { ([datetime]$t).ToString('MM/dd HH:mm') } }
+    $facts = "直近の復帰 $(& $fmt $WokeAt)、ログオン $(& $fmt $LogonAt)、間隔 $(if ($IntervalMinutes -gt 0) { "$IntervalMinutes 分" } else { 'なし' })"
+    $t = if (& $within $WokeAt) { 'wake' } elseif (& $within $LogonAt) { 'logon' } elseif ($IntervalMinutes -gt 0) { 'interval' } else { 'unknown' }
+    return [pscustomobject]@{ Trigger = $t; Note = "推定。$facts" }
+}
+
+# Get-KickTriggerGuess に渡す時刻を、この PC から軽く読む。復帰 = Power-Troubleshooter の ID 1 の記録時刻、
+# ログオン = このユーザーの explorer.exe のうち最も早い起動時刻（ログオンで始まる）。Windows 以外・読めないものは $null
+function Get-KickTriggerFacts {
+    $woke = $null; $logon = $null
+    if (-not $IsWindows) { return [pscustomobject]@{ WokeAt = $null; LogonAt = $null } }
+    try { $woke = (Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1; ProviderName = 'Microsoft-Windows-Power-Troubleshooter' } -MaxEvents 1 -ErrorAction Stop).TimeCreated } catch { }
+    try {
+        $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        $logon = @(Get-Process -Name explorer -ErrorAction Stop | Where-Object { $_.SessionId -eq $sid } | ForEach-Object { try { $_.StartTime } catch { } } | Where-Object { $_ } | Sort-Object) | Select-Object -First 1
+    }
+    catch { }
+    return [pscustomobject]@{ WokeAt = $woke; LogonAt = $logon }
+}
+
 # 利用率（usage。JToken かハッシュ）が、スリープに入った時刻（ISO）より前に取ったものか。capturedAt が無い・読めないときは $false
 function Test-UsageBeforeSleep {
     param($Usage, [string]$SleptAt)

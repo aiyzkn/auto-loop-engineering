@@ -732,6 +732,13 @@ try {
     $xm = [xml](New-KickTaskXml -Kind main -KickScript 'C:\x y\kick.ps1' -Shell 'C:\pwsh.exe' -User 'PC\me' -IntervalMinutes 15)
     $xw = [xml](New-KickTaskXml -Kind weekly -KickScript 'C:\x y\kick.ps1' -Shell 'C:\pwsh.exe' -User 'PC\me' -WeeklyAt $slot)
     Check 'タスクの XML: 間隔の繰り返し（PT15M）と、週次は PC を起こして -Trigger weekly' ($xm.Task.Triggers.TimeTrigger.Repetition.Interval -eq 'PT15M' -and $xm.Task.Settings.WakeToRun -eq 'false' -and $xw.Task.Settings.WakeToRun -eq 'true' -and $xw.Task.Triggers.CalendarTrigger.ScheduleByWeek.WeeksInterval -eq '1' -and $xw.Task.Actions.Exec.Arguments -match '-Trigger weekly$')
+    $gn = [datetime]'2026-12-11T09:00:00'
+    $g1 = Get-KickTriggerGuess -Now $gn -WokeAt $gn.AddMinutes(-4) -LogonAt $gn.AddHours(-3) -IntervalMinutes 30
+    $g2 = Get-KickTriggerGuess -Now $gn -WokeAt $gn.AddHours(-5) -LogonAt $gn.AddMinutes(-3) -IntervalMinutes 30
+    $g3 = Get-KickTriggerGuess -Now $gn -WokeAt $gn.AddHours(-5) -LogonAt $gn.AddHours(-3) -IntervalMinutes 30
+    $g4 = Get-KickTriggerGuess -Now $gn -IntervalMinutes 0
+    Check 'きっかけの推定: 10 分の内の復帰 = wake、ログオン = logon、どちらも古ければ interval、間隔も無ければ unknown' ($g1.Trigger -eq 'wake' -and $g2.Trigger -eq 'logon' -and $g3.Trigger -eq 'interval' -and $g4.Trigger -eq 'unknown' -and $g1.Note -match '^推定。直近の復帰 12/11 08:56') "$($g1.Trigger) $($g2.Trigger) $($g3.Trigger) $($g4.Trigger) / $($g1.Note)"
+    Check 'DryRun（-Trigger なし）で推定したきっかけを表示し、ログにも書く' ($kw1.Text -match 'INFO 起動のきっかけ: (interval|unknown)（推定。' -and (Get-Content (Join-Path $root 'home-a/logs/auto-loop.log') -Raw) -match '\[kick\] 起動のきっかけ: (interval|unknown)（推定。') $kw1.Text
     $xm0 = [xml](New-KickTaskXml -Kind main -KickScript 'C:\k.ps1' -Shell 'C:\pwsh.exe' -User 'PC\me' -IntervalMinutes 0)
     Check '間隔 0 なら繰り返しのトリガーを付けない' (-not $xm0.Task.Triggers.TimeTrigger)
     [IO.File]::WriteAllText((Join-Path $root 'home-a/state/kick.json'), (@{ lastLaunchedAt = (Get-Date).AddHours(-1).ToString('yyyy-MM-ddTHH:mm:sszzz'); lastKind = 'work'; lastIdleAt = '' } | ConvertTo-Json), $utf8)
