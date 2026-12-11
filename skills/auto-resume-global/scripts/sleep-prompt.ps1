@@ -45,6 +45,25 @@ function Write-Log([string]$Message) {
     if ($DryRun) { Write-Host $line }
 }
 
+# スリープの予定・入る時刻を、auto-loop の PC の状況 (指令リポジトリの state/pcs/<ID>.json の sleepState) に書く (ダッシュボードの「スリープ中」)。
+# auto-loop の pc-sleep-note.ps1 (config.json の sleepNoteScript、無ければ ~/.claude/skills/auto-loop/scripts/pc-sleep-note.ps1) があるときだけ。
+# -WaitSeconds が 0 なら待たない。待つときも、その秒数で打ち切ってスリープを妨げない (push が遅いとき)
+function Invoke-SleepNote([string]$State, [string]$PlannedAt = '', [string]$Reason = '', [int]$WaitSeconds = 0) {
+    if ($DryRun) { return }
+    try {
+        $noteScript = if ($cfg -and $cfg.PSObject.Properties['sleepNoteScript'] -and $cfg.sleepNoteScript) { [string]$cfg.sleepNoteScript } else { Join-Path $env:USERPROFILE '.claude\skills\auto-loop\scripts\pc-sleep-note.ps1' }
+        if (-not (Test-Path -LiteralPath $noteScript)) { return }
+        $pwsh = (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if (-not $pwsh) { return }   # pc-sleep-note.ps1 は PowerShell 7 が要る
+        $q = { param($s) '"' + ($s -replace '"', '\"') + '"' }
+        $argText = "-NoProfile -ExecutionPolicy Bypass -File $(& $q $noteScript) -State $State -Via sleep-prompt"
+        if ($PlannedAt) { $argText += " -PlannedAt $(& $q $PlannedAt)" }
+        if ($Reason) { $argText += " -Reason $(& $q $Reason)" }
+        $p = Start-Process -FilePath $pwsh -ArgumentList $argText -WindowStyle Hidden -PassThru
+        if ($WaitSeconds -gt 0 -and -not $p.WaitForExit($WaitSeconds * 1000)) { Write-Log "スリープの印 ($State) の書き込みが $WaitSeconds 秒で終わらない。待たずに進む" }
+    } catch { Write-Log "スリープの印 ($State) を書けなかった: $($_.Exception.Message)" }
+}
+
 # 無人で再開したセッションが使いそうなコマンドラインのログインを確かめ、切れているものの注意の文を返す。
 # gh / glab が PATH にあるときだけ。それぞれ 10 秒で打ち切る (打ち切りは注意にしない)。判定は終了コードだけで、出力は読み捨てる (トークンを表示しない)
 function Get-AuthWarnings {
@@ -370,9 +389,12 @@ try {
         $timer.Start()
         if ($SimulateClick -eq 'sleep') { $btnSleep.PerformClick() } elseif ($SimulateClick -eq 'cancel') { $btnCancel.PerformClick() }
     })
+    $plannedText = if ($noAutoSleep) { '' } else { (Get-Date).AddSeconds($Seconds).ToString('yyyy-MM-ddTHH:mm:sszzz') }
+    Invoke-SleepNote 'pending' $plannedText "上限 $kind (解除 $resetText)"
     [void]$form.ShowDialog()
     $timer.Dispose(); $form.Dispose()
 
+    if ($script:result -eq 'cancel' -or ($script:result -eq 'timeout' -and $noAutoSleep)) { Invoke-SleepNote 'cancel' }
     if ($script:result -eq 'cancel') { Write-Log "キャンセル: スリープしない ($kind、解除 $resetText)$note"; exit 0 }
     if ($script:result -eq 'timeout' -and $noAutoSleep) {
         Write-Log ("スリープしない: 解除まで {0} 時間 ({1} {2} 時間を超える) ({3}、解除 {4}、復帰タスク {5}){6}" -f $hoursText, $maxName, $effMaxHours, $kind, $resetText, $wakeText, $note)
@@ -382,9 +404,11 @@ try {
     if (-not $DryRun) {
         # Suspend (スリープ)。第 3 引数 false でスリープ解除のイベント (復帰タスク) を有効のままにする
         # 戻り値が false なら、Windows がスリープを断った (ドライバー・電源の要求など)。理由が分かるよう記録する
+        Invoke-SleepNote 'sleeping' '' "上限 $kind (解除 $resetText)" 25
         $ok = [System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)
         if (-not $ok) {
             $req = (powercfg /requests 2>&1 | Out-String).Trim() -replace '\s*\r?\n\s*', ' / '
+            Invoke-SleepNote 'cancel'
             Write-Log ("スリープできなかった (SetSuspendState が false。Win32 エラー {0})。powercfg /requests: {1}" -f [Runtime.InteropServices.Marshal]::GetLastWin32Error(), $req)
         }
     }

@@ -739,6 +739,21 @@ try {
     $g4 = Get-KickTriggerGuess -Now $gn -IntervalMinutes 0
     Check 'きっかけの推定: 10 分の内の復帰 = wake、ログオン = logon、どちらも古ければ interval、間隔も無ければ unknown' ($g1.Trigger -eq 'wake' -and $g2.Trigger -eq 'logon' -and $g3.Trigger -eq 'interval' -and $g4.Trigger -eq 'unknown' -and $g1.Note -match '^推定。直近の復帰 12/11 08:56') "$($g1.Trigger) $($g2.Trigger) $($g3.Trigger) $($g4.Trigger) / $($g1.Note)"
     Check 'DryRun（-Trigger なし）で推定したきっかけを表示し、ログにも書く' ($kw1.Text -match 'INFO 起動のきっかけ: (interval|unknown)（推定。' -and (Get-Content (Join-Path $root 'home-a/logs/auto-loop.log') -Raw) -match '\[kick\] 起動のきっかけ: (interval|unknown)（推定。') $kw1.Text
+    # 確認の復帰（kick.checkWakeTimes。タスク AutoLoopKickCheck。20261211-troubleshooting-waking）
+    $cn = [datetime]'2026-12-12T10:00:00'
+    $times = '03:00,09:00,15:00,21:00'
+    Check '確認の復帰: 次の時刻（同じ日の次・日をまたぐ・並びが乱れていても・読めない時刻は飛ばす）' ((Get-CheckWakeSlot $times -Now $cn) -eq [datetime]'2026-12-12T15:00:00' -and (Get-CheckWakeSlot $times -Now ([datetime]'2026-12-12T21:00:00')) -eq [datetime]'2026-12-13T03:00:00' -and (Get-CheckWakeSlot '21:00, 3:00 x 25:00' -Now $cn) -eq [datetime]'2026-12-12T21:00:00' -and $null -eq (Get-CheckWakeSlot '' -Now $cn))
+    Check '確認の復帰: 上限の解除（BlockedUntil）までの時刻は飛ばす' ((Get-CheckWakeSlot $times -Now $cn -BlockedUntil ([datetime]'2026-12-15T08:10:00')) -eq [datetime]'2026-12-15T09:00:00' -and (Get-CheckWakeSlot $times -Now $cn -BlockedUntil ([datetime]'2026-12-12T08:00:00')) -eq [datetime]'2026-12-12T15:00:00')
+    $uFull = @{ capturedAt = '2026-12-12T09:00:00+09:00'; fiveHour = @{ usedPercentage = 40; resetsAt = '2026-12-12T12:00:00+09:00' }; sevenDay = @{ usedPercentage = 100; resetsAt = '2026-12-15T08:00:00+09:00' } }
+    $uOk = @{ capturedAt = '2026-12-12T09:00:00+09:00'; sevenDay = @{ usedPercentage = 99.5; resetsAt = '2026-12-15T08:00:00+09:00' } }
+    $uPast = @{ capturedAt = '2026-12-12T09:00:00+09:00'; fiveHour = @{ usedPercentage = 100; resetsAt = '2026-12-12T09:30:00+09:00' } }
+    Check '確認の復帰: 使い切った窓（100%）の解除がまだ先なら、その時刻まで飛ばす（使い切っていない・解除済みなら飛ばさない）' ((Get-UsageBlockedUntil $uFull -Now $cn) -eq ([datetimeoffset]::Parse('2026-12-15T08:00:00+09:00')).LocalDateTime -and $null -eq (Get-UsageBlockedUntil $uOk -Now $cn) -and $null -eq (Get-UsageBlockedUntil $uPast -Now $cn) -and $null -eq (Get-UsageBlockedUntil $null))
+    $xc = [xml](New-KickTaskXml -Kind check -KickScript 'C:\x y\kick.ps1' -Shell 'C:\pwsh.exe' -User 'PC\me' -At ([datetime]'2026-12-12T15:00:00'))
+    Check 'タスクの XML: 確認の復帰は 1 回だけのトリガーで PC を起こし、-Trigger check' ($xc.Task.Settings.WakeToRun -eq 'true' -and $xc.Task.Triggers.TimeTrigger.StartBoundary -eq '2026-12-12T15:00:00' -and -not $xc.Task.Triggers.TimeTrigger.Repetition -and $xc.Task.Actions.Exec.Arguments -match '-Trigger check$')
+    $cwD = Sync-CheckWakeTask -Kick ([pscustomobject]@{ enabled = $true; checkWakeTimes = $times }) -KickScript 'C:\k.ps1' -NoWrite -Now $cn
+    Check '確認の復帰: -NoWrite では登録しない（dry）' ($cwD.Result -eq 'dry' -and $cwD.At -eq [datetime]'2026-12-12T15:00:00') "$($cwD.Result) $($cwD.At)"
+    $kc1 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Trigger', 'check')
+    Check 'kick.ps1 -Trigger check: 確認の復帰の次の時刻を表示し、間隔を見ない' ($kc1.Text -match 'INFO 確認の復帰: 次 ' -and $kc1.Text -notmatch '前に起こしてから') $kc1.Text
     $xm0 = [xml](New-KickTaskXml -Kind main -KickScript 'C:\k.ps1' -Shell 'C:\pwsh.exe' -User 'PC\me' -IntervalMinutes 0)
     Check '間隔 0 なら繰り返しのトリガーを付けない' (-not $xm0.Task.Triggers.TimeTrigger)
     [IO.File]::WriteAllText((Join-Path $root 'home-a/state/kick.json'), (@{ lastLaunchedAt = (Get-Date).AddHours(-1).ToString('yyyy-MM-ddTHH:mm:sszzz'); lastKind = 'work'; lastIdleAt = '' } | ConvertTo-Json), $utf8)
@@ -889,6 +904,26 @@ try {
     $pcL = Get-Content $pcFile -Raw | ConvertFrom-Json
     Check 'スリープの記録: usage が入った時刻より後に取ったものなら、usageBefore を写さない' ($s4.Result -like 'written*' -and (Get-Content $pcFile -Raw).Contains('"sleptAt": "' + $recLate.sleptAt + '"') -and -not $pcL.lastSleep.PSObject.Properties['usageBefore'] -and -not $s4.Record.Contains('usageBeforeText') -and (Format-SleepRecord $s4.Record) -notmatch '直前の利用率') "$($s4.Result)`n$(Get-Content $pcFile -Raw)"
     Check 'スリープの記録: usageBefore を写す条件（前 / 後 / capturedAt が無い / 読めない）' ((Test-UsageBeforeSleep @{ capturedAt = '2026-12-10T16:00:00+09:00' } '2026-12-10T16:38:40+09:00') -and -not (Test-UsageBeforeSleep @{ capturedAt = '2026-12-10T20:30:00+09:00' } '2026-12-10T16:38:40+09:00') -and -not (Test-UsageBeforeSleep @{ fiveHour = @{} } '2026-12-10T16:38:40+09:00') -and -not (Test-UsageBeforeSleep @{ capturedAt = 'x' } '2026-12-10T16:38:40+09:00') -and (Test-UsageBeforeSleep @{ capturedAt = '2026-12-10T07:00:00Z' } '2026-12-10T16:38:40+09:00'))
+
+    # スリープの予定・入った印（sleepState）と次の復帰（nextWake）。pc-sleep-note.ps1 が書き、起きた後の見回りが古いものを消す（20261211-troubleshooting-waking）
+    $nS = Run 'a' 'pc-sleep-note.ps1' @('-State', 'pending', '-PlannedAt', (& $isoNow 0.05), '-Via', 'sleep-prompt', '-Reason', '上限 five_hour (C:\Users\x\p)')
+    $pcN = Get-Content $pcFile -Raw | ConvertFrom-Json
+    Check 'スリープの印: pending を sleepState に書いて push する（予定の時刻・理由。パスは伏せる）' ($nS.Text -match 'OK pending written-pushed' -and $pcN.sleepState.state -eq 'pending' -and $pcN.sleepState.plannedAt -and $pcN.sleepState.reason -match '<パス>' -and $pcN.sleepState.reason -notmatch 'Users' -and (Gx $a @('log', '-1', '--format=%s')).Text.Trim() -eq '[pc-a-claude] pc-power') "$($nS.Text)`n$(Get-Content $pcFile -Raw)"
+    Run 'a' 'pc-sleep-note.ps1' @('-State', 'sleeping', '-Via', 'sleep-prompt') | Out-Null
+    Run 'a' 'pc-sleep-note.ps1' @('-State', 'pending', '-PlannedAt', (& $isoNow 0.05)) | Out-Null
+    $pcN2 = Get-Content $pcFile -Raw | ConvertFrom-Json
+    Check 'スリープの印: sleeping（入った時刻 since）は、後から届いた pending で上書きしない' ($pcN2.sleepState.state -eq 'sleeping' -and $pcN2.sleepState.since) (Get-Content $pcFile -Raw)
+    $wN = Write-PcStatus -Config $cfgS -Status @{ decision = 'skip'; reason = 'test-3' } -EveryMinutes 60
+    Check 'スリープの印: kick.ps1 が PC の状況を書き直しても sleepState を引き継ぐ' ((Get-Content $pcFile -Raw | ConvertFrom-Json).sleepState.state -eq 'sleeping') "$wN`n$(Get-Content $pcFile -Raw)"
+    $cntN = (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim()
+    Check 'スリープの印: 入って間もない印は消さない（変わらなければ書かない）' ((Update-PcPower $cfgS -ClearStale) -eq 'unchanged' -and (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim() -eq $cntN)
+    $pN = Update-PcPower $cfgS -ClearStale -Now (Get-Date).AddMinutes(10)
+    Check 'スリープの印: 起きた後の見回り（入ってから 3 分より後）は古い印を消す' ($pN -eq 'written-pushed' -and -not (Get-Content $pcFile -Raw | ConvertFrom-Json).PSObject.Properties['sleepState']) "$pN`n$(Get-Content $pcFile -Raw)"
+    Run 'a' 'pc-sleep-note.ps1' @('-State', 'pending') | Out-Null
+    Run 'a' 'pc-sleep-note.ps1' @('-State', 'cancel') | Out-Null
+    Check 'スリープの印: cancel で消す' (-not (Get-Content $pcFile -Raw | ConvertFrom-Json).PSObject.Properties['sleepState']) (Get-Content $pcFile -Raw)
+    $tN = [datetime]'2026-12-12T10:00:00'
+    Check 'スリープの印の古さ: since・plannedAt から 3 分 / 無い・読めないものは古い' (-not (Test-SleepStateStale @{ since = '2026-12-12T09:58:00+09:00' } -Now $tN) -and (Test-SleepStateStale @{ since = '2026-12-12T09:50:00+09:00' } -Now $tN) -and -not (Test-SleepStateStale @{ plannedAt = '2026-12-12T10:01:00+09:00' } -Now $tN) -and (Test-SleepStateStale @{ state = 'pending' } -Now $tN) -and -not (Test-SleepStateStale $null))
     if ($IsWindows) {
         # hold-awake.ps1: 後から起動したほうが前のものを置き換え、1 つだけ残る
         $ha = Join-Path $scripts 'hold-awake.ps1'
