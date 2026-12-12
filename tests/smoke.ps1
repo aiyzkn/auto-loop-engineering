@@ -1096,6 +1096,7 @@ try {
             $fKeep = Join-Path $a "projects/demo/tasks/$idW.md"; $keepOrig = [IO.File]::ReadAllText($fKeep, $utf8)
             [IO.File]::WriteAllText($iFile, "$recUser`n$recClaim`n$recDone`n", $utf8)
             (Get-Item $iFile).LastWriteTime = (Get-Date).AddMinutes(-90)
+            & $setOwner 'cw-i'   # 印はこのセッションのもの（別のセッションに移っていれば、keep_session でも保たない）
             $dq0 = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
             [IO.File]::WriteAllText($fKeep, ($keepOrig -replace '(?m)^keep_session:.*$', 'keep_session: true' -replace '(?m)^status:.*$', 'status: waiting'), $utf8)
             $dq1 = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
@@ -1104,13 +1105,49 @@ try {
             $dq3 = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
             Check 'keep_session のタスクに触れたセッションは終わらせない（done になれば、ふつうの判断に戻る）' ($dq0.Close -and $dq0.Reason -match '^idle-close' -and -not $dq1.Close -and $dq1.Reason -match "^keep-session.*$([regex]::Escape($idW))=waiting" -and -not $dq2.Close -and $dq2.Reason -match '^keep-session' -and $dq3.Close) "$($dq0.Reason) / $($dq1.Reason) / $($dq2.Reason) / $($dq3.Reason)"
             [IO.File]::WriteAllText($fKeep, $keepOrig, $utf8)
-            # keep_session: 印のセッションのプロセスが動いていれば、入力待ちでも「生きている」（ほかのセッションが担当を取らない）
-            [IO.File]::WriteAllText($iFile, "$recUser`n$recDone`n", $utf8)
-            (Get-Item $iFile).LastWriteTime = (Get-Date).AddMinutes(-90)
+            # keep_session: 入力待ちでも、keepIdleMinutes 分までは「生きている」。過ぎたら手放した（20261212-keep-session-stall）
             $mkK = [pscustomobject]@{ sessionId = 'cw-i'; pid = $PID }
+            $setI = { param($Text, $Min) [IO.File]::WriteAllText($iFile, $Text, $utf8); (Get-Item $iFile).LastWriteTime = (Get-Date).AddMinutes(-$Min) }
+            & $setI "$recUser`n$recDone`n" 5
             $lk0 = Test-SessionLive $mkK; $lk1 = Test-SessionLive $mkK -KeepSession
             $lk2 = Test-SessionLive ([pscustomobject]@{ sessionId = 'cw-i'; pid = $h2.Id }) -KeepSession
-            Check 'keep_session なら、プロセスが動いている間は入力待ちでも生きているとみなす（終わっていれば手放した）' (-not $lk0.Live -and $lk0.Reason -eq 'waiting-input' -and $lk1.Live -and $lk1.Reason -eq 'keep-session' -and -not $lk2.Live) "$($lk0.Reason) / $($lk1.Reason) / $($lk2.Reason)"
+            & $setI "$recUser`n$recDone`n" 90
+            $lk3 = Test-SessionLive $mkK -KeepSession; $lk4 = Test-SessionLive $mkK -KeepSession -KeepIdleMinutes 0
+            Check 'keep_session なら、入力待ちでも keepIdleMinutes 分までは生きているとみなし、過ぎれば手放した（0 ならプロセスが終わるまで保つ）' (-not $lk0.Live -and $lk0.Reason -eq 'waiting-input' -and $lk1.Live -and $lk1.Reason -eq 'keep-session' -and -not $lk2.Live -and -not $lk3.Live -and $lk3.Reason -eq 'keep-idle' -and $lk4.Live) "$($lk0.Reason) / $($lk1.Reason) / $($lk2.Reason) / $($lk3.Reason) / $($lk4.Reason)"
+            # ツールの実行中は longToolMinutes まで、上限は解除時刻から数える
+            $recLim = { param($ResetMin) '{"parentUuid":"l","type":"assistant","error":"rate_limit","apiError":"usage_limit_reached","quotaLimits":[{"resetsAt":' + [DateTimeOffset]::Now.AddMinutes($ResetMin).ToUnixTimeSeconds() + ',"rateLimitType":"five_hour"}],"message":{"role":"assistant","content":[{"type":"text","text":"limit"}]}}' }
+            & $setI "$recUser`n$recTool`n" 90; $lt1 = Test-SessionLive $mkK -KeepSession
+            & $setI "$recUser`n$recTool`n" 300; $lt2 = Test-SessionLive $mkK -KeepSession
+            & $setI "$recUser`n$(& $recLim 60)`n" 200; $ll1 = Test-SessionLive $mkK -KeepSession
+            & $setI "$recUser`n$(& $recLim -5)`n" 200; $ll2 = Test-SessionLive $mkK -KeepSession
+            & $setI "$recUser`n$(& $recLim -30)`n" 200; $ll3 = Test-SessionLive $mkK -KeepSession
+            Check 'keep_session: ツールの実行中は longToolMinutes まで、上限は解除時刻から keepIdleMinutes 分まで保つ' ($lt1.Live -and -not $lt2.Live -and $ll1.Live -and $ll2.Live -and -not $ll3.Live) "$($lt1.Reason) / $($lt2.Reason) / $($ll1.Reason) / $($ll2.Reason) / $($ll3.Reason)"
+            # 一連: 保つセッションが手を止めたら、自動起動が引き継ぎ（chrome のタスクなら --chrome）、claim で印が移り、前のセッションは閉じてよい
+            $markOrig = [IO.File]::ReadAllText($mkW, $utf8)
+            $mkSelf = $markOrig | ConvertFrom-Json
+            foreach ($kv in @(@('sessionId', 'cw-i'), @('pid', $PID), @('processStart', ''))) { $mkSelf | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force }
+            [IO.File]::WriteAllText($mkW, ($mkSelf | ConvertTo-Json), $utf8)
+            $keepText = $keepOrig -replace '(?m)^keep_session:.*$', 'keep_session: true' -replace '(?m)^chrome:.*$', 'chrome: true' -replace '(?m)^status:.*$', 'status: doing'
+            [IO.File]::WriteAllText($fKeep, $keepText, $utf8)
+            Gx $a @('commit', '-am', 'keep_session の試験') | Out-Null; Gx $a @('push') | Out-Null
+            $env:CLAUDE_CODE_SESSION_ID = 'cw-new'; $env:CLAUDE_PID = "$PID"
+            & $setI "$recUser`n$recClaim`n$recDone`n" 5
+            $hk1 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+            $hs1 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text
+            $hc1 = Run 'a' 'claim.ps1' @('claim', $idW)
+            & $setI "$recUser`n$recClaim`n$recDone`n" 90
+            $hk2 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+            $hs2 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text
+            $env:AUTO_LOOP_HOME = Join-Path $root 'home-a'
+            $hd1 = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
+            $hc2 = Run 'a' 'claim.ps1' @('claim', $idW)
+            $env:AUTO_LOOP_HOME = Join-Path $root 'home-a'
+            $hd2 = Get-CloseDecision -Config $cfgW -Source kick -SessionIds @('cw-i') -TranscriptPaths @($iFile) -WatchStartedAt (Get-Date).AddMinutes(-90)
+            Check '保つセッションが手を止めて間もない間は、自動起動も claim も引き継がない' ($hk1.Text -match "保つセッションが担当=$([regex]::Escape($idW))" -and $hs1 -match '"keptBySession": true' -and $hc1.Code -eq 2) "$($hk1.Text)`n$($hc1.Text)"
+            Check '手を止めて keepIdleMinutes 分を過ぎたら、自動起動がやることに数え（--chrome）、claim で印が移る' ($hk2.Text -match 'KICK work' -and $hk2.Text -match "保つセッションの手が止まった=$([regex]::Escape($idW))" -and $hk2.Text -match "chrome=on（[^）]*$([regex]::Escape($idW))" -and $hs2 -notmatch '"keptBySession": true' -and $hc2.Code -eq 0 -and (Get-Content $mkW -Raw | ConvertFrom-Json).sessionId -eq 'cw-new') "$($hk2.Text)`n$($hc2.Text)"
+            Check '前のセッションは、印が移るまで閉じず、移ったら閉じる' (-not $hd1.Close -and $hd1.Reason -match '^keep-session' -and $hd2.Close) "$($hd1.Reason) / $($hd2.Reason)"
+            [IO.File]::WriteAllText($fKeep, ([IO.File]::ReadAllText($fKeep, $utf8) -replace '(?m)^keep_session:.*$', 'keep_session:' -replace '(?m)^chrome:.*$', 'chrome:'), $utf8)
+            Gx $a @('commit', '-am', 'keep_session の試験の後始末') | Out-Null; Gx $a @('push') | Out-Null
             # 保留の印（auto-resume-global の state/hold）。auto-resume-global が無ければ書かない
             $holdF = Join-Path $arFake 'state/hold/cw-hold.json'
             $hs = Set-SessionHold ([pscustomobject]@{ SessionId = 'cw-hold'; Pid = $PID; ProcessStart = '' }) 'demo' $idW

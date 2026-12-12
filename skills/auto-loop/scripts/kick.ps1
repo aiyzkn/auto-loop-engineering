@@ -336,11 +336,14 @@ $allTasks = @(Get-LoopTasks $cfg)
 $tasks = @($allTasks | Where-Object { -not $_.paused })
 $pausedCount = @($allTasks | Where-Object { $_.paused -and $_.status -notin @('done', 'dropped', 'archived') }).Count
 $repo = [string]$cfg.controlRepoPath
-# keep_session のタスクで、印のセッションのプロセスがまだ動いているものは、そのセッションが続ける（新しいセッションを起こして取り合わない）
-$heldByKept = @()
+# keep_session のタスクで、印のセッションがまだ続けているものは、そのセッションに任せる（新しいセッションを起こして取り合わない）。
+# 手を止めたまま kick.keepIdleMinutes 分を過ぎたものは手放したとみなし、ふつうの担当中のタスクとして数える（誰も進めない時間を作らない）
+$heldByKept = @(); $keptIdle = @()
 foreach ($kt in @($tasks | Where-Object { $_.keepSession -and $_.claimedBy -eq $me })) {
     $km = @(Get-ActiveMarks | Where-Object { [string]$_.project -eq $kt.project -and [string]$_.task -eq $kt.id }) | Select-Object -First 1
-    if ($km -and (Test-SessionLive $km -KeepSession).Live) { $heldByKept += $kt.id }
+    if (-not $km) { continue }
+    $kl = Test-SessionLive $km -KeepSession -KeepIdleMinutes ([double]$kick.keepIdleMinutes) -LongToolMinutes ([double]$kick.longToolMinutes)
+    if ($kl.Live) { $heldByKept += $kt.id } elseif ($kl.Reason -eq 'keep-idle') { $keptIdle += $kt.id }
 }
 $tasks = @($tasks | Where-Object { $_.id -notin $heldByKept })
 $doing = @($tasks | Where-Object { $_.claimedBy -eq $me -and $_.status -eq 'doing' })
@@ -362,7 +365,7 @@ $depAll = @(Get-LoopTasks $cfg -IncludeArchive)
 $ready = @($tasks | Where-Object { $_.status -eq 'ready' -and -not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee) -and -not (Get-DependencyState $_ $depAll).StartBlocked })
 $inbox = Get-InboxSummary $cfg
 $urgent = @($ready | Where-Object { $_.priority -eq 'urgent' }).Count + $inbox.Urgent
-$summary = "doing=$($doing.Count) 回答あり=$($answered.Count)$(if ($mergedIds.Count) { "（うちマージ済み=$($mergedIds -join ',')）" }) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent$(if ($pausedCount) { " 一時停止=$pausedCount" })$(if ($heldByKept.Count) { " 保つセッションが担当=$($heldByKept -join ',')" })"
+$summary = "doing=$($doing.Count) 回答あり=$($answered.Count)$(if ($mergedIds.Count) { "（うちマージ済み=$($mergedIds -join ',')）" }) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent$(if ($pausedCount) { " 一時停止=$pausedCount" })$(if ($heldByKept.Count) { " 保つセッションが担当=$($heldByKept -join ',')" })$(if ($keptIdle.Count) { " 保つセッションの手が止まった=$($keptIdle -join ',')" })"
 
 # 即時実行でタスクの指定があれば、そのタスクが着手・再開できるものかを見る（できなければ印を消して見送る）
 $reqTask = ''
