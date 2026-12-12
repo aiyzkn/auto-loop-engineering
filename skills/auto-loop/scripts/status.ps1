@@ -73,13 +73,18 @@ $idle = @(Get-IdleDefinitions $cfg)
 # 進行中の印（新旧の名前。同じ案件・同じタスクは 1 つにまとめる。20261121-task-id-collision）
 $active = @(Get-ActiveMarks)
 # 印のセッションの状態（20261120-no-parallel-sessions）。otherSessionLive が true のタスクは、同じ PC の別のセッションが手を動かしているので、再開の候補にしない
+# keptBySession が true のタスク（keep_session）は、印のセッションが入力待ちでも、まだそのセッションが続けるとみなす間のもの（kick.keepIdleMinutes 分まで）。これも再開の候補にしない
 $session = Get-CurrentSession
+$kickCfg = Get-KickConfig $cfg
 foreach ($m in $active) {
     $sid = if ($m.PSObject.Properties['sessionId']) { [string]$m.sessionId } else { '' }
     $isThis = [bool]($session -and $sid -and $sid -eq $session.SessionId)
     $live = if ($sid -and -not $isThis) { Test-SessionLive $m } else { $null }
     $m | Add-Member -NotePropertyName thisSession -NotePropertyValue $isThis -Force
     $m | Add-Member -NotePropertyName otherSessionLive -NotePropertyValue ([bool]($live -and $live.Live)) -Force
+    $keepRow = @($allForDeps | Where-Object { $_.project -eq [string]$m.project -and $_.id -eq [string]$m.task -and $_.keepSession })
+    $kept = [bool]($sid -and -not $isThis -and $keepRow.Count -and (Test-SessionLive $m -KeepSession -KeepIdleMinutes ([double]$kickCfg.keepIdleMinutes) -LongToolMinutes ([double]$kickCfg.longToolMinutes)).Live)
+    $m | Add-Member -NotePropertyName keptBySession -NotePropertyValue $kept -Force
     $m | Add-Member -NotePropertyName sessionState -NotePropertyValue $(if ($isThis) { 'this' } elseif ($live) { $live.Reason } else { 'no-session' }) -Force
 }
 

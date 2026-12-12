@@ -532,6 +532,7 @@ function Get-KickConfig {
         keepOpenSkills       = @('long-run')   # このスキルを使ったセッションは、見張り（close-watch.ps1）が終わらせない
         keepOpenPhrases      = @('終了しないで', '終了させないで', '終わらせないで', '閉じないで', 'keep open', 'keep-open', 'do not close', "don't close")   # 利用者がこう書いたセッションは、見張りが終わらせない
         settledCloseMinutes  = 5        # 入力待ちがこの分続き、担当したタスクが判断待ち・完了などになったら、セッションとウィンドウを終わらせる（0 なら終わらせない。close-watch.ps1）
+        keepIdleMinutes      = 15       # keep_session のタスクを持つセッションが、入力待ちなどで手を止めたままこの分を過ぎたら、手放したとみなす（kick.ps1 が新しいセッションを起こし、claim.ps1 が担当の印を移す。0 ならプロセスが動いている間は手放さない）
         settledCloseResumed  = $true    # auto-resume-global が再開したセッションも、上と同じ条件で終わらせる（auto-loop のタスクに触れたものだけ）
         intervalMinutes      = 0        # この分ごとにも kick.ps1 を起動する（0 なら使わない。15・30 など）。起こすかどうかは同じ判断
         archiveAfterDays     = 7        # 見回りが、完了（archive/ の done）から この日数 経ったタスクを archived にして archived/ に移す（完了の割合の母数から外す。0 なら行わない）
@@ -627,6 +628,7 @@ function Get-SessionActivity {
     }
     $state = 'empty'
     $stamp = $null
+    $limitReset = $null # 最後が上限の記録のときの解除時刻（記録に無ければ $null）
     $pending = $false   # 最後が assistant のツールの呼び出しで、結果がまだ無い（ツールの実行中・権限の確認待ち）
     $lines = Read-SessionTailLines $Path
     for ($i = $lines.Count - 1; $i -ge 0; $i--) {
@@ -645,7 +647,11 @@ function Get-SessionActivity {
         }
         # assistant
         if (($r.PSObject.Properties['apiError'] -and $r.apiError -in @('usage_limit_reached', 'model_requires_usage_credits')) -or
-            ($r.PSObject.Properties['error'] -and $r.error -eq 'rate_limit')) { $state = 'limit'; break }
+            ($r.PSObject.Properties['error'] -and $r.error -eq 'rate_limit')) {
+            $state = 'limit'
+            $li = Get-LimitRecordInfo $r; if ($li) { $limitReset = $li.ResetAt }
+            break
+        }
         $content = @(if ($r.message -and $r.message.PSObject.Properties['content']) { $r.message.content })
         $tool = @($content | Where-Object { $_ -and $_.PSObject.Properties['type'] -and $_.type -eq 'tool_use' })
         $state = if ($tool.Count -gt 0) { 'working' } else { 'waiting-input' }
@@ -665,7 +671,7 @@ function Get-SessionActivity {
     # ツールの実行中は LongToolMinutes まで待つ（試験などの長い実行を、止まっているとみなさない。権限の確認待ちもここに入る）
     $limitMin = if ($pending -and $LongToolMinutes -gt $BusyMinutes) { $LongToolMinutes } else { $BusyMinutes }
     if ($state -eq 'working' -and ((Get-Date) - $lastWrite).TotalMinutes -gt $limitMin) { $state = 'stale' }
-    return [pscustomobject]@{ State = $state; LastWrite = $lastWrite; Path = $Path; PendingTool = $pending; BackgroundTasks = $bgCount }
+    return [pscustomobject]@{ State = $state; LastWrite = $lastWrite; Path = $Path; PendingTool = $pending; BackgroundTasks = $bgCount; LimitResetAt = $limitReset }
 }
 
 # セッションの Claude Code のプロセスが動いているか。Claude Code は動いている間 ~/.claude/sessions/<pid>.json（pid・sessionId）を置く
@@ -1520,9 +1526,13 @@ function Get-CurrentSession {
 #   記録の状態（Get-SessionActivity）が limit（上限の解除待ち）・waiting-input（入力待ち）・empty → 手放した
 #   working・stale（長いツールの実行・権限の確認待ち・バックグラウンドのタスクの終わり待ちもありうる）→ 生きている
 #   記録が見つからない（プロセスは生きている）→ 確かめられないので、生きているとみなす（二重に進めるより安全）
-#   KeepSession（タスクに keep_session）: プロセスが動いていれば、上限の解除待ち・入力待ちでも生きているとみなす（そのセッションを保つ）
+#   KeepSession（タスクに keep_session）: 上限の解除待ち・入力待ちになっても、すぐには手放したとみなさない（Reason = keep-session）。
+#     手を止めたまま KeepIdleMinutes 分を過ぎたら手放した（Reason = keep-idle）。報告だけして応答を終えたセッションを待ち続けて、
+#     誰も進めない時間ができるのを防ぐ（20261212-keep-session-stall）。数え始めは、上限なら解除時刻、ほかは最後の記録。
+#     stale（ツールの結果が長く無い）は LongToolMinutes 分で手放したとみなす。KeepIdleMinutes = 0 なら、プロセスが動いている間は手放さない
 function Test-SessionLive {
-    param($Mark, [double]$BusyMinutes = 15, [string]$ProjectsDir = (Get-ClaudeProjectsDir), [switch]$KeepSession)
+    param($Mark, [double]$BusyMinutes = 15, [string]$ProjectsDir = (Get-ClaudeProjectsDir), [switch]$KeepSession,
+        [double]$KeepIdleMinutes = 15, [double]$LongToolMinutes = 240, [datetime]$Now = (Get-Date))
     $sid = if ($Mark -and $Mark.PSObject.Properties['sessionId']) { [string]$Mark.sessionId } else { '' }
     if (-not $sid) { return [pscustomobject]@{ Live = $false; Reason = 'no-session'; SessionId = '' } }
     $procId = if ($Mark.PSObject.Properties['pid']) { [int]$Mark.pid } else { 0 }
@@ -1538,7 +1548,7 @@ function Test-SessionLive {
             }
             catch { }
         }
-        if ($KeepSession) { return [pscustomobject]@{ Live = $true; Reason = 'keep-session'; SessionId = $sid } }
+        if ($KeepSession -and $KeepIdleMinutes -le 0) { return [pscustomobject]@{ Live = $true; Reason = 'keep-session'; SessionId = $sid } }
     }
     $log = $null
     if (Test-Path -LiteralPath $ProjectsDir) {
@@ -1550,6 +1560,20 @@ function Test-SessionLive {
     if (-not $log) {
         if ($procId -gt 0) { return [pscustomobject]@{ Live = $true; Reason = 'no-transcript'; SessionId = $sid } }
         return [pscustomobject]@{ Live = $false; Reason = 'no-transcript'; SessionId = $sid }
+    }
+    if ($KeepSession -and $procId -gt 0) {
+        $a = Get-SessionActivity -Path $log -BusyMinutes $BusyMinutes -LongToolMinutes $LongToolMinutes
+        $live = $true
+        if ($a.State -ne 'working' -and $a.LastWrite) {
+            $from = $a.LastWrite; $wait = $KeepIdleMinutes
+            if ($a.State -eq 'stale') { $wait = [math]::Max($KeepIdleMinutes, $LongToolMinutes) }
+            elseif ($a.State -eq 'limit') {
+                if ($a.LimitResetAt) { if ($a.LimitResetAt -gt $from) { $from = $a.LimitResetAt } }
+                else { $wait = [math]::Max($KeepIdleMinutes, 300) }   # 解除時刻が記録に無い。5 時間の窓が過ぎるまで待つ
+            }
+            $live = ($Now - $from).TotalMinutes -lt $wait
+        }
+        return [pscustomobject]@{ Live = $live; Reason = $(if ($live) { 'keep-session' } else { 'keep-idle' }); SessionId = $sid }
     }
     $state = (Get-SessionActivity -Path $log -BusyMinutes $BusyMinutes).State
     return [pscustomobject]@{ Live = ($state -in @('working', 'stale')); Reason = $state; SessionId = $sid }
@@ -1657,12 +1681,20 @@ function Remove-SessionHold {
 }
 
 # TaskIds のうち、keep_session が付いた（done・dropped・保管済みでない）タスク。読めなければ $null
+# 進行中の印が別のセッションに移ったもの（手が止まって引き継がれた）は、このセッション（SessionIds）が保つ理由にならないので除く
 function Get-KeepSessionTasks {
-    param($Config, [string[]]$TaskIds)
+    param($Config, [string[]]$TaskIds, [string[]]$SessionIds = @())
     # 空の配列は、関数の戻り値にすると $null になる（「読めない」と区別できない）ので、カンマで包んで返す
     if (-not @($TaskIds).Count) { return , @() }
-    try { $all = @(Get-LoopTasks $Config) } catch { return $null }
-    return , @($all | Where-Object { $_.id -in @($TaskIds) -and $_.keepSession -and $_.status -notin @('done', 'dropped', 'archived') })
+    try { $all = @(Get-LoopTasks $Config); $marks = @(Get-ActiveMarks) } catch { return $null }
+    $keep = @()
+    foreach ($t in @($all | Where-Object { $_.id -in @($TaskIds) -and $_.keepSession -and $_.status -notin @('done', 'dropped', 'archived') })) {
+        $m = @($marks | Where-Object { [string]$_.project -eq $t.project -and [string]$_.task -eq $t.id }) | Select-Object -First 1
+        $owner = if ($m -and $m.PSObject.Properties['sessionId']) { [string]$m.sessionId } else { '' }
+        if ($owner -and @($SessionIds).Count -and $owner -notin @($SessionIds)) { continue }
+        $keep += $t
+    }
+    return , @($keep)
 }
 
 # セッションを終わらせてはいけない理由（無ければ ''）。セッションの記録（本体。再開元も）から探す:
@@ -1732,9 +1764,9 @@ function Get-CloseDecision {
     $keep = Get-KeepOpenReason -Paths $TranscriptPaths -Skills @($kick.keepOpenSkills) -Phrases @($kick.keepOpenPhrases)
     if ($keep) { return (& $r $false "keep-open（$keep。状態 $state）") }
     # claim.ps1 で触れたタスクに keep_session が付いていれば、上限の解除待ち・入力の無い時間が続いても終わらせない
-    # （Chrome の拡張機能などをつないだセッションを保つため。タスクが done・dropped になれば、ふつうの判断に戻る）
+    # （Chrome の拡張機能などをつないだセッションを保つため。タスクが done・dropped になる・別のセッションに引き継がれれば、ふつうの判断に戻る）
     $refs = @(Get-SessionTaskRefs $TranscriptPaths)
-    $ks = Get-KeepSessionTasks -Config $Config -TaskIds $refs
+    $ks = Get-KeepSessionTasks -Config $Config -TaskIds $refs -SessionIds $SessionIds
     if ($null -eq $ks) { return (& $r $false "keep-session（タスクの状態を読めない。状態 $state）") }
     if (@($ks).Count) { return (& $r $false "keep-session（keep_session のタスク: $((@($ks) | ForEach-Object { "$($_.id)=$($_.status)" }) -join ' ')。状態 $state）") }
     # ツールの実行中（試験などの長い実行）は、longToolMinutes までは「書かれない」で終わらせない
