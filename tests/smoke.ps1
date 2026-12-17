@@ -1154,6 +1154,15 @@ try {
             & $setI "$recUser`n$(& $recLim -5)`n" 200; $ll2 = Test-SessionLive $mkK -KeepSession
             & $setI "$recUser`n$(& $recLim -30)`n" 200; $ll3 = Test-SessionLive $mkK -KeepSession
             Check 'keep_session: ツールの実行中は longToolMinutes まで、上限は解除時刻から keepIdleMinutes 分まで保つ' ($lt1.Live -and -not $lt2.Live -and $ll1.Live -and $ll2.Live -and -not $ll3.Live) "$($lt1.Reason) / $($lt2.Reason) / $($ll1.Reason) / $($ll2.Reason) / $($ll3.Reason)"
+            # 応答待ちで固まった形（最後がツールの結果で、ほかに実行中のツールが無い）は、longToolMinutes まで待たない
+            $recUse2 = '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tA","name":"Bash","input":{}},{"type":"tool_use","id":"tB","name":"Bash","input":{}}]}}'
+            $recRes = { param($Id) '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"' + $Id + '","content":"ok"}]}}' }
+            $allRes = "$recUser`n$recUse2`n$(& $recRes 'tA')`n$(& $recRes 'tB')`n"
+            & $setI $allRes 20; $ls1 = Test-SessionLive $mkK -KeepSession
+            & $setI $allRes 40; $ls2 = Test-SessionLive $mkK -KeepSession
+            & $setI "$recUser`n$recUse2`n$(& $recRes 'tA')`n" 40; $ls3 = Test-SessionLive $mkK -KeepSession
+            & $setI "$recUser`n$recUse2`n$(& $recRes 'tA')`n" 300; $ls4 = Test-SessionLive $mkK -KeepSession
+            Check 'keep_session: 応答待ちで固まったら 30 分で手放した（並列のツールが 1 つでも実行中なら longToolMinutes まで保つ）' ($ls1.Live -and -not $ls2.Live -and $ls2.Reason -eq 'keep-idle' -and $ls3.Live -and -not $ls4.Live) "$($ls1.Reason) / $($ls2.Reason) / $($ls3.Reason) / $($ls4.Reason)"
             # 一連: 保つセッションが手を止めたら、自動起動が引き継ぎ（chrome のタスクなら --chrome）、claim で印が移り、前のセッションは閉じてよい
             $markOrig = [IO.File]::ReadAllText($mkW, $utf8)
             $mkSelf = $markOrig | ConvertFrom-Json
