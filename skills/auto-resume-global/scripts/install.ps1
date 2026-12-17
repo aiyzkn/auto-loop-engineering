@@ -102,6 +102,7 @@ $defaults = [ordered]@{
     forkSession            = $true             # 新しいセッション ID に分けて再開する (止まったときのウィンドウと二重に書き込まない)
     remoteControl          = $true             # 再開した claude を Remote Control つきで起動する (--remote-control。スマートフォンから接続し直せる)
     remoteControlName      = ''                # Remote Control のセッション名。空なら「<フォルダー名> (上限後の再開 MM/dd HH:mm)」
+    chromeCheckScript      = ''                # 再開で --chrome を付けるかを答えるスクリプト。空なら auto-loop の chrome-check.ps1 (無ければ付けない)
     archivePreviousRemoteSession = $true       # 再開したら、前のセッションの Remote Control のセッションを archive する (一覧に残って紛らわしくないように)
     marginMinutes          = 3                # 解除時刻からこの分だけ待ってから再開する
     fallbackWaitMinutes    = 60                # 記録に解除時刻が無いときの待ち時間

@@ -149,7 +149,7 @@ auto-resume.ps1（ログオン時など）
 | `forkSession` | `true` | （`resume`）新しいセッション ID に分けて再開する |
 | `remoteControl` | `true` | （`resume`）再開した claude を `--remote-control` つきで起動する（起動後に `/remote-control` を実行したのと同じ）。再開は別のセッションになり元のリモート接続は切れるので、スマートフォンの Claude アプリなどから新しいセッションへ接続し直せるようにする |
 | `remoteControlName` | `""` | （`resume`）Remote Control のセッション名。空なら `<フォルダー名> (上限後の再開 MM/dd HH:mm)`（再起動からの再開は「再起動後の再開」） |
-| `chromeCheckScript` | 無し | （`resume`）`--chrome` を付けるかを答えるスクリプト。書かなければ `~/.claude/skills/auto-loop/scripts/chrome-check.ps1`（`auto-loop` を導入した PC だけにある。無ければ何も付けない）。元のセッションが Chrome の要るタスクを担当していれば、Chrome が動いていないときに起動し、`--chrome` を付けて再開する |
+| `chromeCheckScript` | `""` | （`resume`）`--chrome` を付けるかを答えるスクリプト。空なら `~/.claude/skills/auto-loop/scripts/chrome-check.ps1`（`auto-loop` を導入した PC だけにある。無ければ何も付けない）。元のセッションが Chrome の要るタスクを担当していれば、Chrome が動いていないときに起動し、`--chrome` を付けて再開する |
 | `archivePreviousRemoteSession` | `true` | （`resume`、`forkSession` のとき）前のセッションに付いていた Remote Control のセッションを archive する。claude が終了時に archive するのは正常に終わったときだけで、止まったウィンドウが開いたまま・再起動で強制終了だと一覧に残って紛らわしいため。前のセッションの記録の `bridge-session` の行からブリッジの ID（`cse_…`）を読み、新しい方がつながってから（最大 300 秒待つ。つながらなければ残す）、Claude Code と同じ API（`POST /v1/code/sessions/<id>/archive`）を Claude Code のログイン情報で呼ぶ。トークンは更新しない。結果は `logs/auto-resume.log` に `archive-remote:` で書く。archive は削除ではない（Claude Code にも unarchive の API がある） |
 | `marginMinutes` / `fallbackWaitMinutes` | `3` / `60` | 解除時刻から待つ分 / 解除時刻が記録に無いときに待つ分 |
 | `maxAgeHours` | `192` | これより前に止まったセッションは扱わない |
