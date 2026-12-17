@@ -129,6 +129,18 @@ if (-not $cfg.PSObject.Properties['remoteControl'] -or $cfg.remoteControl) {
     }
     $claudeArgs += @('--remote-control', $rcName)
 }
+# 元のセッションが Chrome の要るタスク (auto-loop の chrome: true) を担当していたら、--chrome を付け、Chrome が動いていなければ起動する。
+# 判断は auto-loop の chrome-check.ps1 が行う (pwsh 7 が要る)。無い・失敗したときは、何も付けずに再開する
+$chromeCheck = if ($cfg.PSObject.Properties['chromeCheckScript'] -and $cfg.chromeCheckScript) { [string]$cfg.chromeCheckScript } else { Join-Path $HOME '.claude\skills\auto-loop\scripts\chrome-check.ps1' }
+if (Test-Path -LiteralPath $chromeCheck) {
+    try {
+        $pwsh = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($pwsh) {
+            $chromeOut = [string](& $pwsh.Source -NoProfile -File $chromeCheck -SessionId $SessionId -Start | Select-Object -Last 1)
+            if ($chromeOut -match '^on\b') { $claudeArgs += '--chrome'; Write-Host "Claude in Chrome を有効にします ($chromeOut)" -ForegroundColor DarkGray }
+        }
+    } catch { Write-Host "Chrome を確かめられませんでした: $($_.Exception.Message)" -ForegroundColor DarkGray }
+}
 $claudeArgs += @('--permission-mode', $Mode, $prompt)
 
 # 動いている印 (再起動で中断したかを、auto-resume.ps1 が次の起動で判断する)
