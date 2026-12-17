@@ -443,6 +443,38 @@ try {
         $m1.Mode -eq 'on' -and ($m1.Tasks -join ',') -eq '20261210-c' -and $m2.Mode -eq 'off' -and $m3.Mode -eq 'off' -and $m4.Mode -eq 'on' -and ($m4.Tasks -join ',') -eq '20261210-c' -and
         $m5.Mode -eq 'off' -and $m6.Mode -eq '' -and $m7.Mode -eq 'on') "$($m1.Mode) $($m2.Mode) $($m3.Mode) $($m4.Mode) $($m5.Mode) '$($m6.Mode)' $($m7.Mode)"
 
+    # Chrome の自動起動（chrome-check.ps1。20261217-chrome-autostart）。実物の Chrome は起動しない
+    $kS = Get-KickConfig ([pscustomobject]@{ kick = [pscustomobject]@{} }); $kOff = Get-KickConfig ([pscustomobject]@{ kick = [pscustomobject]@{ startChrome = $false } })
+    $plans = @((Get-ChromeStartPlan $kS $true 'x'), (Get-ChromeStartPlan $kS $false 'x'), (Get-ChromeStartPlan $kS $false ''), (Get-ChromeStartPlan $kOff $false 'x')) -join ','
+    Check 'Chrome の起動の判断: 動いていれば何もしない・無ければ起動・見つからない・設定で無効' ($plans -eq 'running,start,missing,disabled') $plans
+    $mains = @('"C:\p\chrome.exe"', '"C:\p\chrome.exe" --restore-last-session', '"C:\p\chrome.exe" --type=renderer', 'chrome.exe --headless=new', 'chrome.exe --user-data-dir=C:\t') | ForEach-Object { Test-ChromeMainCommand $_ }
+    Check 'ふだんの Chrome の本体だけを数える（子プロセス・ヘッドレス・別のプロファイルは数えない）' (($mains -join ',') -eq 'True,True,False,False,False') ($mains -join ',')
+    Check 'chromePath の指定が無い場所なら、ほかを探さずに空を返す' ((Find-ChromePath (Join-Path $root 'no-chrome.exe')) -eq '')
+    $mk = @([pscustomobject]@{ task = 't-c'; sessionId = 'S1' }, [pscustomobject]@{ task = 't-n'; sessionId = 'S1' }, [pscustomobject]@{ task = 't-p'; sessionId = 'S1' }, [pscustomobject]@{ task = 't-d'; sessionId = 'S1' }, [pscustomobject]@{ task = 't-o'; sessionId = 'S2' })
+    $tk = @(@('t-c', $true, $false, 'doing'), @('t-n', $false, $false, 'doing'), @('t-p', $true, $true, 'doing'), @('t-d', $true, $false, 'done'), @('t-o', $true, $false, 'doing')) | ForEach-Object { [pscustomobject]@{ id = $_[0]; chrome = $_[1]; paused = $_[2]; status = $_[3] } }
+    $sc = @(Get-SessionChromeTasks $mk $tk 'S1') -join ','; $sc0 = @(Get-SessionChromeTasks $mk $tk '').Count
+    Check 'セッションの担当のうち chrome のタスクだけを返す（一時停止・完了・別のセッションは除く）' ($sc -eq 't-c' -and $sc0 -eq 0) "$sc / $sc0"
+    $cc = Run 'a' 'chrome-check.ps1' @('-SessionId', 'no-such-session', '-Start')
+    Check 'chrome-check.ps1: 担当に chrome のタスクが無いセッションでは off（Chrome に触れない）' ($cc.Code -eq 0 -and $cc.Text -match '^off chrome=- tasks=') $cc.Text
+
+    # 上限・再起動のあとの再開で --chrome を付けるか（引数を記録するだけの claude の代役と、答えを返すだけの chrome-check の代役で確かめる）
+    if ($IsWindows) {
+        $rs = Join-Path $root 'resume'; New-Item -ItemType Directory -Force $rs | Out-Null
+        Copy-Item (Join-Path (Split-Path -Parent $PSScriptRoot) 'skills/auto-resume-global/scripts/resume-session.ps1') $rs
+        [IO.File]::WriteAllText((Join-Path $rs 'claude.cmd'), "@echo off`r`necho %* > `"%~dp0args.txt`"`r`n", $utf8)
+        $chkF = Join-Path $rs 'check.ps1'
+        $rcfg = @{ claudePath = (Join-Path $rs 'claude.cmd'); forkSession = $true; remoteControl = $false; archivePreviousRemoteSession = $false; resumePrompt = 'go'; chromeCheckScript = $chkF }
+        [IO.File]::WriteAllText((Join-Path $rs 'config.json'), ($rcfg | ConvertTo-Json), $utf8)
+        $argsOf = { param($Answer)
+            if ($null -eq $Answer) { Remove-Item $chkF -Force -ErrorAction SilentlyContinue } else { [IO.File]::WriteAllText($chkF, "param([string]`$SessionId, [switch]`$Start)`nWrite-Output '$Answer'`n", $utf8) }
+            Remove-Item (Join-Path $rs 'args.txt') -Force -ErrorAction SilentlyContinue
+            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $rs 'resume-session.ps1') -SessionId s-old -Cwd $rs -NewSessionId s-new *> $null
+            if (Test-Path (Join-Path $rs 'args.txt')) { [IO.File]::ReadAllText((Join-Path $rs 'args.txt')).Trim() } else { '(起動していない)' }
+        }
+        $rOn = & $argsOf 'on chrome=running tasks=t'; $rOff = & $argsOf 'off chrome=- tasks='; $rNone = & $argsOf $null
+        Check '再開: chrome-check が on なら --chrome を付け、off・スクリプトが無いときは付けずに再開する' ($rOn -match '--resume s-old .*--chrome' -and $rOff -match '--resume s-old' -and $rOff -notmatch '--chrome' -and $rNone -match '--resume s-old' -and $rNone -notmatch '--chrome') "$rOn / $rOff / $rNone"
+    }
+
     Write-Output '9c. 依存（depends）とアーカイブ（archived）'
     $dA = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', '依存の先行', '-Slug', 'dep-pre')
     $dAId = (($dA.Text -split "`n")[0] -replace '^OK ', '').Trim()

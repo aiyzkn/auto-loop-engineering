@@ -56,7 +56,10 @@ PC（とエージェント）ごとに 1 回行う。何度行っても安全（
    | `checkWakeTimes` | `'03:00,09:00,15:00,21:00'` | 確認の復帰。この時刻（1 日に数回）に PC を起こして `kick.ps1 -Trigger check` を動かす（タスク `AutoLoopKickCheck`。1 回だけのトリガーを、`kick.ps1`・`kick-poll.ps1` が次の時刻に登録し直す。`minIntervalHours` を見ない）。Windows のアイドルのスリープなど、復帰のタスクが無いまま眠ったときの取りこぼしを拾う。やることが無ければ何もしないので、PC は Windows の無人のスリープ（復帰の約 2 分後）でまた眠る。上限を使い切っている間（利用率が 100% の窓・セッションの記録の上限）は、その解除より後の時刻にする。空なら使わない（タスクを消す） |
    | `statusEveryMinutes` | `60` | PC の状況（指令リポジトリの `state/pcs/<ID>.json`。判断・理由・セッションの数・次の復帰・週次の起動の時刻・直近 7 日の上限の窓）を、中身が変わらなくてもこの分ごとに書き直す（`0` なら書かない）。このファイルだけをコミットし、作業ツリーにほかの変更が無いときだけ push する。パスは書かない |
    | `permissionMode` / `remoteControl` | `auto` / `true` | 起こすセッションの権限モード・Remote Control |
-   | `chrome` | `task` | Claude in Chrome。`task` = 即時実行の指定のタスク、または起こすきっかけのタスク（自分の `doing`・回答の届いたもの・着手できる `ready`）に `chrome: true` があれば `--chrome`、無ければ `--no-chrome` で起こす（手が空いたときの作業も `--no-chrome`）。`inherit` = どちらも付けない（Claude Code の既定 `claudeInChromeDefaultEnabled` に従う）。上限からの再開（`auto-resume-global`）は対象外で、Claude Code の既定に従う |
+   | `chrome` | `task` | Claude in Chrome。`task` = 即時実行の指定のタスク、または起こすきっかけのタスク（自分の `doing`・回答の届いたもの・着手できる `ready`）に `chrome: true` があれば `--chrome`、無ければ `--no-chrome` で起こす（手が空いたときの作業も `--no-chrome`）。`inherit` = どちらも付けない（Claude Code の既定 `claudeInChromeDefaultEnabled` に従う）。上限・再起動のあとの再開（`auto-resume-global`）は、元のセッションが `chrome: true` のタスクを担当していたときだけ `--chrome` を付ける（ほかは Claude Code の既定に従う） |
+   | `startChrome` | `true` | `--chrome` で起こす・再開する前に、Chrome が動いていなければ起動する（Windows だけ。`chrome-check.ps1`）。PC の再起動のあとに拡張機能につながらず止まるのを防ぐ |
+   | `chromePath` | 空 | `chrome.exe` の場所。空なら自動で探す |
+   | `chromeArgs` | 空 | Chrome に渡す引数の配列。拡張機能を入れたプロファイルが既定でないとき（例 `["--profile-directory=Profile 1"]`） |
    | `prompt` | 空 | 最初に送る指示（空なら既定の「`/auto-loop next` を実行」） |
 
    起こさなかった理由は `~/.claude/auto-loop/logs/auto-loop.log` の `[kick]` の行に残る

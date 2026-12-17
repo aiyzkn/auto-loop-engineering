@@ -546,6 +546,9 @@ function Get-KickConfig {
         permissionMode       = 'auto'   # 起こすセッションの権限モード
         remoteControl        = $true    # --remote-control つきで起こす
         chrome               = 'task'   # Claude in Chrome: task = chrome: true のタスクのために起こすときだけ --chrome、ほかは --no-chrome / inherit = どちらも付けない（Claude Code の既定に従う）
+        startChrome          = $true    # chrome: true のタスクのためのセッションの前に、Chrome が動いていなければ起動する（chrome-check.ps1。Windows だけ）
+        chromePath           = ''       # chrome.exe の場所。空なら既定の場所・レジストリの App Paths から探す
+        chromeArgs           = @()      # Chrome に渡す引数。拡張機能を入れたプロファイルが既定でないときに使う（例 '--profile-directory=Profile 1'）
         prompt               = ''       # 最初に送る指示。空なら既定（/auto-loop next）
     }
     if ($Config.PSObject.Properties.Name -contains 'kick' -and $Config.kick) {
@@ -570,6 +573,70 @@ function Get-KickChromeMode {
     $ids = @($Candidates | Where-Object { $_.chrome } | ForEach-Object { $_.id } | Select-Object -Unique)
     if ($ids.Count) { return (& $r 'on' $ids) }
     return (& $r 'off' @())
+}
+
+# chrome.exe のコマンド ラインが、利用者のふだんの Chrome の本体か。子プロセス（--type=）と、試験の道具が起こした別のプロファイル・ヘッドレスは数えない
+# （これらがあっても、拡張機能はつながらない）
+function Test-ChromeMainCommand {
+    param([string]$CommandLine)
+    return -not ($CommandLine -match '--type=|--headless|--user-data-dir')
+}
+
+function Test-ChromeRunning {
+    if (-not $IsWindows) { return $false }
+    $sid = (Get-Process -Id $PID).SessionId   # 別の利用者の Chrome は数えない
+    return @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe' AND SessionId=$sid" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and (Test-ChromeMainCommand $_.CommandLine) }).Count -gt 0
+}
+
+function Find-ChromePath {
+    param([string]$Configured = '')
+    if ($Configured) { return $(if (Test-Path -LiteralPath $Configured) { $Configured } else { '' }) }
+    $cands = @()
+    foreach ($h in 'HKCU:', 'HKLM:') {
+        try { $cands += [string](Get-Item -LiteralPath "$h\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe" -ErrorAction Stop).GetValue('') } catch { }
+    }
+    foreach ($r in $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) { if ($r) { $cands += (Join-Path $r 'Google\Chrome\Application\chrome.exe') } }
+    foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
+    return ''
+}
+
+# Chrome をどうするか。running = もう動いている / disabled = kick.startChrome が false / missing = chrome.exe が無い / start = 起動する
+function Get-ChromeStartPlan {
+    param($Kick, [bool]$Running, [string]$Path)
+    if ($Running) { return 'running' }
+    if (-not $Kick.startChrome) { return 'disabled' }
+    if (-not $Path) { return 'missing' }
+    return 'start'
+}
+
+# Chrome が動いていなければ起動し、結果（running / disabled / missing / started / failed / unsupported。DryRun なら start）を返す。失敗しても投げない
+function Start-ChromeIfNeeded {
+    param($Kick, [switch]$DryRun, [int]$WaitSeconds = 30)
+    if (-not $IsWindows) { return 'unsupported' }
+    $path = Find-ChromePath ([string]$Kick.chromePath)
+    $plan = Get-ChromeStartPlan $Kick (Test-ChromeRunning) $path
+    if ($plan -ne 'start' -or $DryRun) { return $plan }
+    try {
+        $p = @{ FilePath = $path }
+        $extra = @($Kick.chromeArgs | Where-Object { $_ } | ForEach-Object { if ("$_" -match '\s') { "`"$_`"" } else { "$_" } })
+        if ($extra.Count) { $p.ArgumentList = $extra }
+        Start-Process @p
+        $until = (Get-Date).AddSeconds($WaitSeconds)
+        while (-not (Test-ChromeRunning)) { if ((Get-Date) -ge $until) { throw "$WaitSeconds 秒待っても動き出さない" }; Start-Sleep -Milliseconds 500 }
+        Start-Sleep -Seconds 5   # 拡張機能が読み込まれるのを待つ（目安。つながったかは、セッションが Chrome のツールで確かめる）
+        Write-LoopLog 'chrome' "Chrome を起動した（$path $($extra -join ' ')）"
+        return 'started'
+    }
+    catch { Write-LoopLog 'chrome' "Chrome を起動できなかった: $($_.Exception.Message)"; return 'failed' }
+}
+
+# セッションが担当している（この PC の進行中の印がある）タスクのうち、chrome: true のものの ID。一時停止・終わったものは除く
+function Get-SessionChromeTasks {
+    param($Marks, $Tasks, [string]$SessionId)
+    if (-not $SessionId) { return @() }
+    $ids = @($Marks | Where-Object { [string]$_.sessionId -eq $SessionId } | ForEach-Object { [string]$_.task })
+    return @($Tasks | Where-Object { $ids -contains $_.id -and $_.chrome -and -not $_.paused -and $_.status -notin @('done', 'dropped', 'archived') } | ForEach-Object { $_.id })
 }
 
 # Claude Code のセッションの記録（~/.claude/projects/<プロジェクト>/<ID>.jsonl）の末尾 MaxBytes バイトを行に分けて返す。

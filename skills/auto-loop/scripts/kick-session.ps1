@@ -106,6 +106,8 @@ if ($Task) {
 }
 if ($Chrome -eq 'on') {
     $prompt += " Claude in Chrome を有効にして起動しました（Chrome が要るタスク: $ChromeTasks）。"
+    $chromeState = Start-ChromeIfNeeded $kick   # PC の再起動のあとなど、Chrome が動いていなければ起動する（kick.startChrome）
+    Write-Host "Chrome: $chromeState" -ForegroundColor DarkGray
 }
 elseif ($Chrome -eq 'off') {
     # AGENTS.md「Chrome が要るタスク」が、この一句で Chrome を無効にしたセッションを見分ける
