@@ -645,6 +645,50 @@ try {
     [IO.File]::WriteAllText((Join-Path $root 'home-a/state/kick.json'), (@{ lastLaunchedAt = (Get-Date).AddMinutes(-10).ToString('yyyy-MM-ddTHH:mm:sszzz'); lastKind = 'work'; lastIdleAt = '' } | ConvertTo-Json), $utf8)
     $k5 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
     Check '前に起こしてから間が無ければ見送る' ($k5.Text -match 'SKIP 前に起こしてから') $k5.Text
+    $reqPathP = Join-Path $a 'state/kick/pc-a-claude.json'
+    $writeReqP = { param([string]$T) New-Item -ItemType Directory -Force (Split-Path -Parent $reqPathP) | Out-Null; [IO.File]::WriteAllText($reqPathP, (@{ requestedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); by = 'dashboard:test'; task = $T } | ConvertTo-Json), $utf8) }
+    # エージェントの一時停止（state/pause.json。20261218-claude-usage-pause）
+    $pzFile = Join-Path $a 'state/pause.json'; $arMark = Join-Path $arFake 'disabled'
+    $pz0 = Run 'a' 'pause.ps1' @('-Until', '2000-01-01')
+    Check '一時停止: 過去の期限は受け付けない' ($pz0.Code -eq 1 -and -not (Test-Path $pzFile)) $pz0.Text
+    $pz1 = Run 'a' 'pause.ps1' @('-Days', '2', '-Reason', '試験の停止')
+    $pzJ = if (Test-Path $pzFile) { Get-Content $pzFile -Raw | ConvertFrom-Json } else { $null }
+    Check '一時停止: pause.ps1 -Days が state/pause.json を書いてコミットし、auto-resume-global に disabled を置く' ($pz1.Code -eq 0 -and $pzJ -and $pzJ.reason -eq '試験の停止' -and (Gx $a @('log', '-1', '--format=%s', '--', 'state/pause.json')).Text -match 'pause' -and (Test-Path $arMark) -and $pz1.Text -match 'auto-resume-global: disabled') $pz1.Text
+    $kp1 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+    & $writeReqP ''
+    $kp2 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Trigger', 'now')
+    Remove-Item $reqPathP -Force
+    Check '一時停止: 自動起動・即時実行のどちらも見送る（理由に期限と理由）' ($kp1.Text -match 'SKIP エージェントの一時停止中（\d{4}-\d{2}-\d{2} \d{2}:\d{2} まで' -and $kp1.Text -match '試験の停止' -and $kp2.Text -match 'SKIP エージェントの一時停止中') "$($kp1.Text)`n$($kp2.Text)"
+    $kpF = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Force')
+    Check '一時停止: -Force では見ない' ($kpF.Text -notmatch '一時停止中') $kpF.Text
+    $sp = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
+    $spT = (Run 'a' 'status.ps1' @('-NoPull')).Text
+    Check '一時停止: 一覧に出る（JSON の pause・文の 1 行）' ($sp.pause.active -eq $true -and $sp.pause.reason -eq '試験の停止' -and $spT -match 'エージェントの一時停止中') $spT
+    $pp = Run 'a' 'kick-poll.ps1' @('-DryRun', '-SkipSystemChecks')
+    Check '一時停止: 見回りが一時停止を見る' ($pp.Text -match 'INFO 一時停止: エージェントの一時停止中' -and $pp.Text -match 'auto-resume-global: unchanged') $pp.Text
+    Import-Module (Join-Path $scripts 'lib/AutoLoop.psm1') -Force
+    $cfgP = [pscustomobject]@{ controlRepoPath = $a; agentId = 'pc-a-claude' }
+    $pNow = Get-LoopPause $cfgP
+    $cwP = Sync-CheckWakeTask -Kick ([pscustomobject]@{ checkWakeTimes = '06:00,12:00'; enabled = $true }) -KickScript 'x' -Pause $pNow -NoWrite
+    $cwN = Sync-CheckWakeTask -Kick ([pscustomobject]@{ checkWakeTimes = '06:00,12:00'; enabled = $true }) -KickScript 'x' -NoWrite
+    Check '一時停止: 確認の復帰は期限の後に回す' ($cwP.At -and $cwP.At -gt $pNow.Until.LocalDateTime -and $cwN.At -and $cwN.At -lt $cwP.At) "pause=$($cwP.At) none=$($cwN.At) until=$($pNow.Until)"
+    [IO.File]::WriteAllText($pzFile, '{ "until": "", "by": "test" }', $utf8)
+    $pInf = Get-LoopPause $cfgP
+    $cwI = Sync-CheckWakeTask -Kick ([pscustomobject]@{ checkWakeTimes = '06:00'; enabled = $true }) -KickScript 'x' -Pause $pInf -NoWrite
+    [IO.File]::WriteAllText($pzFile, (@{ until = (Get-Date).AddMinutes(-5).ToString('yyyy-MM-ddTHH:mm:sszzz'); by = 'test' } | ConvertTo-Json), $utf8)
+    $pExp = Get-LoopPause $cfgP
+    $kpE = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+    Check '一時停止: 期限が空なら解除まで止める（確認の復帰なし）・期限切れなら止めない' ($pInf.Active -and -not $pInf.Until -and -not $cwI.At -and -not $pExp.Active -and $pExp.Expired -and $kpE.Text -notmatch '一時停止中') $kpE.Text
+    Gx $a @('checkout', '--', 'state/pause.json') | Out-Null
+    $pz2 = Run 'a' 'pause.ps1' @('-Off')
+    Check '一時停止: -Off で state/pause.json を消し、自分が置いた disabled だけを消す' ($pz2.Code -eq 0 -and -not (Test-Path $pzFile) -and -not (Test-Path $arMark) -and $pz2.Text -match 'auto-resume-global: enabled') $pz2.Text
+    [IO.File]::WriteAllText($arMark, '', $utf8)
+    $pz3 = Run 'a' 'pause.ps1' @('-Until', '2099-01-01')
+    $pz3u = (Get-LoopPause $cfgP).UntilText
+    $pz4 = Run 'a' 'pause.ps1' @('-Off')
+    Check '一時停止: 日付だけの期限はその日の終わりまで・利用者が置いた disabled は消さない' ($pz3.Code -eq 0 -and $pz3u -like '2099-01-02T00:00:00*' -and $pz4.Code -eq 0 -and (Test-Path $arMark)) "$($pz3.Text)`n$pz3u`n$($pz4.Text)"
+    Remove-Item $arMark -Force
+
 
     # 即時実行の印（ダッシュボードの「いま実行」「このタスクを実行」。state/kick/<ID>.json）
     $kn0 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Trigger', 'now')

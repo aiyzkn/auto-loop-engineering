@@ -1,6 +1,6 @@
 ---
 name: auto-loop
-description: "ループエンジニアリング（長時間・複数案件の作業を、指令リポジトリの Markdown で状態管理しながら進める）の手順。依頼の起票、着手前の確認（認証・push 先・本流のリモート）、担当の主張、区切りごとの状態の記録、上限・再起動のあとの再開、サブエージェントへの委任、完了の報告までを扱う。複数の PC・複数のエージェント（Claude と Copilot など）・複数の GitHub / GitLab アカウントをまたぐ。「ループの状態を見せて」「受付を整理して」「この依頼を起票して」「次のタスクに着手して」「次にやることを決めて」「着手前の確認をして」「状態を記録して」「中断したところから再開して」「Opus に並列で任せて」「タスクを完了にして」で自動適用。複数ステップに及ぶ作業を直接頼まれたときも、着手の前に起票する。/auto-loop <setup|status|intake|start|next|preflight|checkpoint|resume|delegate|finish>。上限の解除時刻に PC を起こしてセッションを再開するのは auto-resume-global。"
+description: "ループエンジニアリング（長時間・複数案件の作業を、指令リポジトリの Markdown で状態管理しながら進める）の手順。依頼の起票、着手前の確認（認証・push 先・本流のリモート）、担当の主張、区切りごとの状態の記録、上限・再起動のあとの再開、サブエージェントへの委任、完了の報告までを扱う。複数の PC・複数のエージェント（Claude と Copilot など）・複数の GitHub / GitLab アカウントをまたぐ。「ループの状態を見せて」「受付を整理して」「この依頼を起票して」「次のタスクに着手して」「次にやることを決めて」「着手前の確認をして」「状態を記録して」「中断したところから再開して」「Opus に並列で任せて」「タスクを完了にして」「エージェントを n 日止めて」「一時停止を解除して」で自動適用。複数ステップに及ぶ作業を直接頼まれたときも、着手の前に起票する。/auto-loop <setup|status|intake|start|next|preflight|checkpoint|resume|delegate|finish|pause>。上限の解除時刻に PC を起こしてセッションを再開するのは auto-resume-global。"
 ---
 
 # /auto-loop — ループエンジニアリングの手順
@@ -36,6 +36,7 @@ description: "ループエンジニアリング（長時間・複数案件の作
 | `resume` | 中断からの再開 | [references/resume.md](references/resume.md) |
 | `delegate` | サブエージェントへの委任 | [references/delegate.md](references/delegate.md) |
 | `finish` | 完了の報告・解放・片付け | [references/finish.md](references/finish.md) |
+| `pause [<n> 日 \| <日付> まで \| off]` | エージェントの一時停止（キットの外で Claude を使う期間、自動起動・上限からの再開・クラウドの起票を止める）の設定・解除・表示 | [references/pause.md](references/pause.md) |
 
 スクリプトは `pwsh -NoProfile -File <scripts>/<名前>.ps1` で実行する。終了コードは 0 = 成功、1 = 実行できなかった、2 = 担当できない（`claim.ps1`）。
 

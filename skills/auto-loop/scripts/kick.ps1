@@ -40,6 +40,8 @@
   （エスカレーション。Move-KickRequest。回された依頼は回し直さない。回し先にすでに印があれば上書きしない）。
   起こした・やることが無い・印が古い（24 時間超）など、続けても起こせないときは印を消して push する（結果は PC の状況の lastRequest）。
   ほかのセッションが動いている・上限の解除待ちのときは印を残し、次の見回りでやり直す
+  エージェントの一時停止（指令リポジトリの state/pause.json。pause.ps1・ダッシュボードが書く）の期限までは、どのきっかけでも起こさない
+  （即時実行の印も消す。確認の復帰は期限の後に回す。-Force では見ない。Get-LoopPause）
   終了コード: 0 = 起こした・見送った / 1 = 設定が読めない
 .PARAMETER Trigger
   起動のきっかけ（ログに書く）。weekly（週の解除時刻）・now（即時実行の印）・check（確認の復帰。タスク AutoLoopKickCheck）のときは 6 の間隔を見ない。
@@ -114,6 +116,30 @@ function Test-Pid($Id, [string]$StartedAt) {
 function Get-HoursSince([string]$Iso) {
     if (-not $Iso) { return $null }
     try { return ([datetimeoffset]::Now - [datetimeoffset]::Parse($Iso)).TotalHours } catch { return $null }
+}
+
+# 0p. エージェントの一時停止（指令リポジトリの state/pause.json。20261218-claude-usage-pause）。止めている間は、どのきっかけでも起こさない。
+#     週の解除時刻のタスクの登録（0）も行わない。即時実行の印は、続けても起こせないので消す。確認の復帰は期限の後に回す（期限なしなら消す）
+if (-not $Force) {
+    $pause = try { Get-LoopPause $cfg } catch { $null }
+    if ($pause -and $pause.Active) {
+        if ($Trigger -eq 'now') { $req = Read-KickRequest $cfg; if ($req) { $script:request = $req } }
+        if ($kick.enabled -or $DryRun) {
+            try {
+                $cw = Sync-CheckWakeTask -Kick $kick -KickScript $PSCommandPath -Pause $pause -NoWrite:$DryRun -SkipSystemChecks:$SkipSystemChecks
+                if ($DryRun) { Write-Output "INFO 確認の復帰: $(if ($cw.At) { "次 $($cw.At.ToString('MM/dd HH:mm'))（一時停止の期限の後）" } else { 'なし（一時停止中）' })" }
+                elseif ($cw.Result -eq 'registered' -or $cw.Result -eq 'removed') { Write-LoopLog 'kick' "確認の復帰のタスク AutoLoopKickCheck: $($cw.Result)（一時停止中$(if ($cw.At) { "。次 $($cw.At.ToString('MM/dd HH:mm'))" })）" }
+            }
+            catch { Write-LoopLog 'kick' "確認の復帰のタスクを合わせられなかった: $($_.Exception.Message)" }
+        }
+        $script:pcStatus.pausedUntil = $pause.UntilText
+        Skip (Format-LoopPause $pause)
+    }
+    # 期限切れ・解除のあと、見回り（kick-poll.ps1）より先に起きたとき: この PC が一時停止で置いた auto-resume-global の disabled を消す（2 で見送らないように）
+    if (-not $DryRun) {
+        $pa = Sync-PauseAutoResume -Pause $pause -ArHome $arHome
+        if ($pa -eq 'enabled' -or $pa -like 'failed*') { Write-LoopLog 'kick' "一時停止の解除: auto-resume-global を戻した（$pa）" }
+    }
 }
 
 # 0. 週の解除時刻のタスクを合わせる（有効なときだけ。失敗しても判断は続ける）
@@ -331,6 +357,11 @@ if (-not $Force -and $Trigger -notin @('weekly', 'now', 'check') -and $null -ne 
 $pull = Update-ControlRepo $cfg
 $pullNote = if ($pull.Ok) { '' } else { "。指令リポジトリを取り込めなかった（$($pull.Reason)）ので手元の版で判断" }
 $pullNote += $idleNote
+# 取り込んだ版で、エージェントの一時停止を見直す（0p は手元の版。ダッシュボードで止めた直後など）
+if (-not $Force) {
+    $pause = try { Get-LoopPause $cfg } catch { $null }
+    if ($pause -and $pause.Active) { $script:pcStatus.pausedUntil = $pause.UntilText; Skip (Format-LoopPause $pause) }
+}
 $allTasks = @(Get-LoopTasks $cfg)
 # 一時停止（paused）のタスクは、やることに数えない（着手・再開・即時実行のどれでも起こさない）
 $tasks = @($allTasks | Where-Object { -not $_.paused })

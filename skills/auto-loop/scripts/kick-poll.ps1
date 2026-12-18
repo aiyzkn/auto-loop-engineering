@@ -11,6 +11,8 @@
        スリープの予定・入った印（sleepState。sleep-prompt.ps1 が pc-sleep-note.ps1 で書く）が古ければ消す（見回りが動いている = 起きている）
     1b. 利用率（ステータスラインが書いた state/usage.json）の % か解除時刻が、PC の状況（state/pcs/<agentId>.json の usage）と違えば、
        usage だけを書き換えて push する（Update-PcUsage。kick.ps1 の判断を待たずに、ダッシュボードに今の値を届ける）
+    1d. エージェントの一時停止（指令リポジトリの state/pause.json）の間は、auto-resume-global に disabled を置き、週の起動 AutoLoopKickWeekly を無効にする。
+       解除・期限切れで、この PC が止めたものだけを戻す（state/pause-local.json）。確認の復帰（1a3）は期限の後に回す
     1c. この PC で手を動かしているセッションが担当しているタスク（進行中の印。Get-RunningTasks）が、PC の状況の running と違えば、
        running だけを書き換えて push する（Update-PcRunning。ダッシュボードの「Claude 実行中」）
     2. git ls-remote で指令リポジトリの先頭のコミットを見る（軽い）。前に見たものと同じで、手元に印も無ければ、何もせずに終わる（ログも書かない）
@@ -76,8 +78,9 @@ if ($kick.recordSleep -and -not $SkipSystemChecks) {
 
 # 1a3. 確認の復帰のタスク（AutoLoopKickCheck）を次の時刻に合わせ（kick.ps1 と同じ。登録済みの時刻と同じなら何もしない）、
 #      PC を起こすタスクのうち次に動くもの（nextWake）と、古くなったスリープの予定・入った印（sleepState。起きているので消す）を PC の状況に反映する
+$pause = try { Get-LoopPause $cfg } catch { $null }
 if (-not $SkipSystemChecks) {
-    $cw = try { Sync-CheckWakeTask -Kick $kick -KickScript (Join-Path $PSScriptRoot 'kick.ps1') -NoWrite:$DryRun } catch { [pscustomobject]@{ At = $null; Blocked = $null; Result = "failed: $($_.Exception.Message)" } }
+    $cw = try { Sync-CheckWakeTask -Kick $kick -KickScript (Join-Path $PSScriptRoot 'kick.ps1') -Pause $pause -NoWrite:$DryRun } catch { [pscustomobject]@{ At = $null; Blocked = $null; Result = "failed: $($_.Exception.Message)" } }
     if ($DryRun) { Write-Output "INFO 確認の復帰: $(if ($cw.At) { "次 $($cw.At.ToString('MM/dd HH:mm'))" } else { 'なし' })（$($cw.Result)）" }
     elseif ($cw.Result -in @('registered', 'removed') -or $cw.Result -like 'failed*') { Write-LoopLog 'kick-poll' "確認の復帰のタスク AutoLoopKickCheck: $($cw.Result)$(if ($cw.At) { "（次 $($cw.At.ToString('MM/dd HH:mm'))）" })" }
     $pw = try { Update-PcPower $cfg -Set @{ nextWake = (Get-NextWakeInfo) } -ClearStale -NoWrite:$DryRun } catch { "failed: $($_.Exception.Message)" }
@@ -112,6 +115,22 @@ $rr = try { Update-PcRunning $cfg -Running @(Get-RunningTasks -BusyMinutes ([dou
 if ($DryRun) { Write-Output "INFO 実行中のタスク: $rr" }
 elseif ($rr -like 'written-local*' -or $rr -like 'failed*') { Write-LoopLog 'kick-poll' "実行中のタスクを PC の状況に反映: $rr" }
 
+# 1d. エージェントの一時停止（state/pause.json。20261218-claude-usage-pause）: 止めている間は auto-resume-global（上限からの自動再開・復帰）と
+#     週の解除時刻の起動（AutoLoopKickWeekly）を止め、解除・期限切れで、この PC が止めたものだけを戻す。期限切れは先頭が変わらなくても来るので、毎回見る
+$arHome = if ($env:AUTO_LOOP_AUTO_RESUME_HOME) { $env:AUTO_LOOP_AUTO_RESUME_HOME } else { Join-Path $HOME '.claude/auto-resume-global' }
+$syncPause = {
+    $script:pause = try { Get-LoopPause $cfg } catch { $null }
+    $pa = Sync-PauseAutoResume -Pause $script:pause -ArHome $arHome -NoWrite:$DryRun
+    $pw2 = Sync-PauseWeeklyTask -Pause $script:pause -NoWrite:$DryRun -SkipSystemChecks:$SkipSystemChecks
+    if ($DryRun) { Write-Output "INFO 一時停止: $(if ($script:pause -and $script:pause.Active) { Format-LoopPause $script:pause } else { 'なし' })。auto-resume-global: $pa、週の起動: $pw2" }
+    else {
+        foreach ($x in @(@('auto-resume-global', $pa), @('週の起動 AutoLoopKickWeekly', $pw2))) {
+            if ($x[1] -in @('disabled', 'enabled') -or $x[1] -like 'failed*') { Write-LoopLog 'kick-poll' "一時停止: $($x[0]) を $(switch ($x[1]) { 'disabled' { '止めた' } 'enabled' { '戻した' } default { $x[1] } })" }
+        }
+    }
+}
+& $syncPause
+
 if (-not $changed -and -not $autoDue -and -not (Test-Path -LiteralPath $reqFile)) {
     if ($DryRun) { Write-Output "SKIP 指令リポジトリの先頭は前と同じ（$(if ($head) { $head.Substring(0, 7) } else { '不明' })）で、即時実行の印も無い" }
     exit 0
@@ -139,6 +158,9 @@ if ($changed -or $autoDue) {
         [IO.File]::WriteAllText($stateFile, ($st | ConvertTo-Json), $utf8)
     }
 }
+
+# 3c. 取り込んだ版で、一時停止を見直す（ダッシュボードで止めた・解除した直後）
+if ($changed) { & $syncPause }
 
 # 4. 自分宛ての印
 if (-not (Test-Path -LiteralPath $reqFile)) {
