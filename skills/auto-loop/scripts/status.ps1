@@ -88,16 +88,19 @@ foreach ($m in $active) {
     $m | Add-Member -NotePropertyName sessionState -NotePropertyValue $(if ($isThis) { 'this' } elseif ($live) { $live.Reason } else { 'no-session' }) -Force
 }
 
+# エージェントの一時停止（state/pause.json。pause.ps1）
+$pause = Get-LoopPause $cfg
 if ($Json) {
     [pscustomobject]@{
         agentId = $me; controlRepo = $cfg.controlRepoPath; pulled = $(if ($pull) { $pull.Reason } else { 'skipped' })
-        inbox = $inbox; inboxUrgent = $inboxSummary.Urgent; tasks = @($rows | Select-Object * -ExcludeProperty sort, prio); idle = $idle; active = $active; exclusive = $exclusive; dependencyCycles = $cycles
+        pause = [ordered]@{ active = $pause.Active; until = $pause.UntilText; by = $pause.By; reason = $pause.Reason; expired = $pause.Expired }; inbox = $inbox; inboxUrgent = $inboxSummary.Urgent; tasks = @($rows | Select-Object * -ExcludeProperty sort, prio); idle = $idle; active = $active; exclusive = $exclusive; dependencyCycles = $cycles
     } | ConvertTo-Json -Depth 5
     exit 0
 }
 
 Write-Output "エージェント: $me   指令リポジトリ: $($cfg.controlRepoPath)"
 if ($pull -and -not $pull.Ok) { Write-Output "WARN 取り込めなかった（$($pull.Reason)）。手元の版で表示する: $($pull.Detail)" }
+if ($pause.Active) { Write-Output "$(Format-LoopPause $pause)。自動起動・上限からの再開・クラウドの起票は動かない（解除: pause.ps1 -Off）" }
 Write-Output "受付（inbox.md）の未整理: $inbox 件$(if ($inboxSummary.Urgent) { "（うち 緊急 $($inboxSummary.Urgent) 件）" })"
 if ($rows.Count -eq 0) { Write-Output '該当するタスクは無い' }
 else {

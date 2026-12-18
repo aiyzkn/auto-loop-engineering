@@ -2392,7 +2392,7 @@ function Get-UsageBlockedUntil {
 # kick.checkWakeTimes が空ならタスクを消す。BlockedUntil は呼び手が渡す上限の解除時刻（kick.ps1 は記録の上限も渡す）。利用率の使い切りはここで見る。
 # 戻り値: [pscustomobject]@{ At = 次の時刻（$null なら無し）; Blocked = 飛ばした先の時刻; Result = 'registered' / 'unchanged' / 'removed' / 'off' / 'dry' / 'failed: …' }
 function Sync-CheckWakeTask {
-    param($Kick, [string]$KickScript, $BlockedUntil = $null, [switch]$NoWrite, [switch]$SkipSystemChecks, [datetime]$Now = (Get-Date))
+    param($Kick, [string]$KickScript, $BlockedUntil = $null, $Pause = $null, [switch]$NoWrite, [switch]$SkipSystemChecks, [datetime]$Now = (Get-Date))
     $name = 'AutoLoopKickCheck'
     $file = Join-Path (Get-LoopHome) 'state/kick-check.json'
     $prev = ''; $prevBlocked = $null
@@ -2409,7 +2409,11 @@ function Sync-CheckWakeTask {
     foreach ($c in @($BlockedUntil, (Get-UsageBlockedUntil (Read-UsageSnapshot) -Now $Now), $prevBlocked)) {
         if ($null -ne $c -and ([datetime]$c) -gt $Now -and (-not $blocked -or ([datetime]$c) -gt $blocked)) { $blocked = [datetime]$c }
     }
-    $at = Get-CheckWakeSlot -Times ([string]$Kick.checkWakeTimes) -Now $Now -BlockedUntil $blocked
+    # エージェントの一時停止（Get-LoopPause）: 期限までは起こさない（期限なしなら復帰のタスクを消す）。前に決めた解除待ち（blockedUntil）には残さない
+    #（期限の前に解除されたら、次の見回りでふつうの時刻に戻すため）
+    $slotFrom = $blocked
+    if ($Pause -and $Pause.Active -and $Pause.Until -and ($null -eq $slotFrom -or $Pause.Until.LocalDateTime -gt $slotFrom)) { $slotFrom = $Pause.Until.LocalDateTime }
+    $at = if ($Pause -and $Pause.Active -and -not $Pause.Until) { $null } else { Get-CheckWakeSlot -Times ([string]$Kick.checkWakeTimes) -Now $Now -BlockedUntil $slotFrom }
     $res = { param($r) [pscustomobject]@{ At = $at; Blocked = $blocked; Result = $r } }
     $atIso = if ($at) { $at.ToString('yyyy-MM-ddTHH:mm:sszzz') } else { '' }
     if ($NoWrite) { return (& $res 'dry') }
@@ -2501,5 +2505,145 @@ function Update-PcPower {
     if ($r.Ok) { return 'written-pushed' } else { return "written-local（push できなかった: $($r.Reason)）" }
 }
 
+
+# ---- エージェントの一時停止（指令リポジトリの state/pause.json。20261218-claude-usage-pause） ----
+# キットの外で Claude を使いたい期間、キットが Claude を起こす動き（自動起動・即時実行・上限からの自動再開・確認の復帰・クラウドの起票）を止める。
+# 全 PC・クラウドで 1 つ。形: { "until": "<ISO。この時刻まで止める>", "by": "<誰が>", "reason": "<理由。任意>", "setAt": "<ISO>" }
+# until が過ぎたら止めない（ファイルは残っていてよい）。until が空・読めないときは「解除するまで止める」とみなす（止める側に倒す）
+function Get-LoopPausePath { param($Config) return (Join-Path ([string]$Config.controlRepoPath) 'state/pause.json') }
+
+# 戻り値: Active（いま止めているか）・Until（[datetimeoffset]。期限なしなら $null）・UntilText・By・Reason・SetAt・Exists・Expired・Path
+function Get-LoopPause {
+    param($Config, [datetimeoffset]$Now = [datetimeoffset]::Now)
+    $file = Get-LoopPausePath $Config
+    $p = [pscustomobject]@{ Active = $false; Until = $null; UntilText = ''; By = ''; Reason = ''; SetAt = ''; Exists = $false; Expired = $false; Path = $file }
+    if (-not (Test-Path -LiteralPath $file)) { return $p }
+    $p.Exists = $true
+    $j = $null
+    try { $j = [IO.File]::ReadAllText($file, $script:Utf8NoBom) | ConvertFrom-Json } catch { }
+    $get = { param($n) if ($j -and $j.PSObject.Properties[$n] -and $null -ne $j.$n) { $j.$n } else { $null } }
+    $p.UntilText = ConvertTo-IsoText (& $get 'until')
+    $p.By = [string](& $get 'by'); $p.Reason = [string](& $get 'reason'); $p.SetAt = ConvertTo-IsoText (& $get 'setAt')
+    if ($p.UntilText) {
+        try { $p.Until = [datetimeoffset]::Parse($p.UntilText, [Globalization.CultureInfo]::InvariantCulture) } catch { $p.Until = $null }
+    }
+    if ($p.Until) { $p.Expired = ($p.Until -le $Now); $p.Active = -not $p.Expired }
+    else { $p.Active = $true }   # 期限が無い・読めない: 解除するまで止める
+    return $p
+}
+
+# 一時停止を 1 行で表す（ログ・一覧・見送りの理由）
+function Format-LoopPause {
+    param($Pause)
+    if (-not $Pause -or -not $Pause.Active) { return '' }
+    $until = if ($Pause.Until) { "$($Pause.Until.LocalDateTime.ToString('yyyy-MM-dd HH:mm')) まで" } else { '期限なし（解除するまで）' }
+    return "エージェントの一時停止中（$until$(if ($Pause.By) { "。$($Pause.By) が設定" })$(if ($Pause.Reason) { "。理由: $($Pause.Reason)" })）"
+}
+
+# 一時停止を書く・消す。state/pause.json だけをコミットし、作業ツリーにほかの変更が無ければ push する（Remove-KickRequest と同じ考え方）。
+# Until を省くと消す（解除）。戻り値: 'written-pushed' / 'written-local…' / 'removed-pushed' / 'removed-local…' / 'absent' / 'failed: …'
+function Set-LoopPause {
+    param($Config, $Until = $null, [switch]$Clear, [string]$By = '', [string]$Reason = '')
+    $repo = [string]$Config.controlRepoPath
+    $id = [string]$Config.agentId
+    $rel = 'state/pause.json'
+    $file = Join-Path $repo $rel
+    $kind = 'written'
+    $lock = Enter-ControlLock $Config
+    try {
+        if ($Clear) {
+            if (-not (Test-Path -LiteralPath $file)) { return 'absent' }
+            $kind = 'removed'
+            if ((Invoke-Git $repo @('ls-files', '--', $rel)).Text.Trim()) {
+                $rm = Invoke-Git $repo @('rm', '-q', '--', $rel)
+                if ($rm.Code -ne 0) { return "failed: rm $($rm.Text.Trim())" }
+            }
+            else { Remove-Item -LiteralPath $file -Force; return 'removed-local（コミットされていない印）' }
+            $msg = "[$id] pause: 解除"
+        }
+        else {
+            $u = if ($Until -is [datetimeoffset]) { $Until } elseif ($Until -is [datetime]) { [datetimeoffset]$Until } else { $null }
+            if (-not $u) { return 'failed: 期限（Until）が要る' }
+            New-Item -ItemType Directory -Force (Split-Path -Parent $file) | Out-Null
+            $doc = [ordered]@{ until = $u.ToString('yyyy-MM-ddTHH:mm:sszzz'); by = $(if ($By) { $By } else { $id }); reason = $Reason; setAt = (Get-NowIso) }
+            Write-LoopText $file ((($doc | ConvertTo-Json) -replace "`r`n", "`n") + "`n")
+            Invoke-Git $repo @('add', '--', $rel) | Out-Null
+            $msg = "[$id] pause: $($u.ToString('yyyy-MM-dd HH:mm')) まで"
+        }
+        $c = Invoke-Git $repo @('commit', '-m', $msg, '--', $rel)
+        if ($c.Code -ne 0) { return "failed: commit $($c.Text.Trim())" }
+    }
+    finally { Exit-ControlLock $lock }
+    if ((Invoke-Git $repo @('status', '--porcelain')).Text.Trim()) { return "$kind-local（ほかの変更があるので push していない。sync.ps1 で送る）" }
+    $r = Sync-ControlRepo $Config -Message "[$id] pause"
+    if ($r.Ok) { return "$kind-pushed" } else { return "$kind-local（push できなかった: $($r.Reason)）" }
+}
+
+# 一時停止で、この PC が止めたもの（解除で戻すのは、自分が止めたものだけ）。~/.claude/auto-loop/state/pause-local.json
+function Read-PauseLocal {
+    $f = Join-Path (Get-LoopHome) 'state/pause-local.json'
+    $h = @{ autoResumeDisabled = $false; weeklyDisabled = $false }
+    if (Test-Path -LiteralPath $f) { try { $j = [IO.File]::ReadAllText($f, $script:Utf8NoBom) | ConvertFrom-Json; foreach ($k in @('autoResumeDisabled', 'weeklyDisabled')) { if ($j.PSObject.Properties[$k]) { $h[$k] = [bool]$j.$k } } } catch { } }
+    return $h
+}
+function Write-PauseLocal {
+    param([hashtable]$State)
+    $f = Join-Path (Get-LoopHome) 'state/pause-local.json'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $f) | Out-Null
+    $State.at = Get-NowIso
+    Write-LoopText $f ((([pscustomobject]$State) | ConvertTo-Json) + "`n")
+}
+
+# 一時停止の間、auto-resume-global を止める（上限からの自動再開・解除時刻の復帰）。auto-resume-global の disabled の印を置き、
+# 置いたことを state/pause-local.json に残す。解除・期限切れで、自分が置いた印だけを消す（利用者が手で置いた disabled は消さない）。
+# 戻り値: 'disabled' / 'enabled' / 'unchanged' / 'not-installed' / 'dry: …' / 'failed: …'
+function Sync-PauseAutoResume {
+    param($Pause, [string]$ArHome, [switch]$NoWrite)
+    if (-not $ArHome -or -not (Test-Path -LiteralPath (Join-Path $ArHome 'config.json'))) { return 'not-installed' }
+    $mark = Join-Path $ArHome 'disabled'
+    $st = Read-PauseLocal
+    $exists = Test-Path -LiteralPath $mark
+    try {
+        if ($Pause -and $Pause.Active) {
+            if ($exists) { return 'unchanged' }
+            if ($NoWrite) { return 'dry: disabled を置く' }
+            Write-LoopText $mark "auto-loop のエージェントの一時停止（state/pause.json）で置いた。解除・期限切れで auto-loop が消す`n"
+            $st.autoResumeDisabled = $true; Write-PauseLocal $st
+            return 'disabled'
+        }
+        if (-not $st.autoResumeDisabled) { return 'unchanged' }
+        if ($NoWrite) { return 'dry: disabled を消す' }
+        if ($exists) { Remove-Item -LiteralPath $mark -Force }
+        $st.autoResumeDisabled = $false; Write-PauseLocal $st
+        return 'enabled'
+    }
+    catch { return "failed: $($_.Exception.Message)" }
+}
+
+# 一時停止の間、週の解除時刻の起動（タスク AutoLoopKickWeekly。PC を起こす）を無効にする。解除・期限切れで、自分が無効にしたものだけを有効に戻す。
+# 戻り値: 'disabled' / 'enabled' / 'unchanged' / 'absent' / 'off' / 'dry: …' / 'failed: …'
+function Sync-PauseWeeklyTask {
+    param($Pause, [switch]$NoWrite, [switch]$SkipSystemChecks)
+    if (-not $IsWindows -or $SkipSystemChecks) { return 'off' }
+    $name = 'AutoLoopKickWeekly'
+    $st = Read-PauseLocal
+    try {
+        $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        if (-not $task) { if ($st.weeklyDisabled -and -not $NoWrite) { $st.weeklyDisabled = $false; Write-PauseLocal $st }; return 'absent' }
+        if ($Pause -and $Pause.Active) {
+            if ($task.State -eq 'Disabled') { return 'unchanged' }
+            if ($NoWrite) { return 'dry: 無効にする' }
+            Disable-ScheduledTask -TaskName $name | Out-Null
+            $st.weeklyDisabled = $true; Write-PauseLocal $st
+            return 'disabled'
+        }
+        if (-not $st.weeklyDisabled) { return 'unchanged' }
+        if ($NoWrite) { return 'dry: 有効に戻す' }
+        if ($task.State -eq 'Disabled') { Enable-ScheduledTask -TaskName $name | Out-Null }
+        $st.weeklyDisabled = $false; Write-PauseLocal $st
+        return 'enabled'
+    }
+    catch { return "failed: $($_.Exception.Message)" }
+}
 
 Export-ModuleMember -Function *
