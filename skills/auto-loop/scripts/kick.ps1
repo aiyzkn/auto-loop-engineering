@@ -107,6 +107,14 @@ function Skip([string]$Reason, [switch]$Retry) {
     exit 0
 }
 # 印の pid のプロセスが、印を書いた時刻より前から動いているか（pid の使い回しを、動いていると取り違えない）
+# 見送りの理由のセッションが、この kick.ps1 を呼んだセッション自身か（Claude Code の中から -DryRun などで呼んだとき）。
+# 自身ならツールの実行中なので、必ず「動いている」になる。別のセッションと読み違えないよう、その旨を添える
+function Get-SelfSessionNote([string]$SessionId) {
+    $self = [string]$env:CLAUDE_CODE_SESSION_ID
+    if ($self -and $SessionId -and $SessionId -eq $self) { return '。これはこの kick.ps1 を呼んだセッション自身（ツールの実行中なので動いている扱い。手を止めれば数えない）' }
+    return ''
+}
+
 function Test-Pid($Id, [string]$StartedAt) {
     if (-not $Id) { return $false }
     $p = Get-Process -Id ([int]$Id) -ErrorAction SilentlyContinue
@@ -299,7 +307,7 @@ if (-not $SkipSystemChecks) {
             $runLog = @()
             if ($run.sessionId -and (Test-Path -LiteralPath $projects)) { $runLog = @(Get-ChildItem -LiteralPath $projects -Recurse -File -Filter "$($run.sessionId).jsonl" -ErrorAction SilentlyContinue | Select-Object -First 1) }
             if ($runLog.Count -gt 0) { $runState = (Get-SessionActivity -Path $runLog[0].FullName -BusyMinutes ([double]$kick.busyMinutes) -LongToolMinutes ([double]$kick.longToolMinutes)).State }
-            if ($runState -eq 'working') { Skip "前に起こしたセッションが動いている（pid $($run.pid)、$($run.startedAt) から）" -Retry }
+            if ($runState -eq 'working') { Skip "前に起こしたセッションが動いている（pid $($run.pid)、$($run.startedAt) から$(Get-SelfSessionNote ([string]$run.sessionId))）" -Retry }
             Write-LoopLog 'kick' "前に起こしたセッションは手が止まっている（$runState、pid $($run.pid)）。数えない"
         }
         elseif (-not $DryRun) { Remove-Item -LiteralPath $runFile -Force -ErrorAction SilentlyContinue }   # 印だけが残っている（再起動など）
@@ -330,7 +338,7 @@ if ($kick.busyMinutes -gt 0) {
         $script:pcStatus.sessions = $counts
         if ($busy.Working.Count -gt 0) {
             $w = $busy.Working[0]
-            Skip "ほかのセッションが動いている（$($w.Project) の $($w.SessionId.Substring(0, [math]::Min(8, $w.SessionId.Length)))、$($kick.busyMinutes) 分の内に作業の記録がある。ほか $($busy.Working.Count - 1) 件）" -Retry
+            Skip "ほかのセッションが動いている（$($w.Project) の $($w.SessionId.Substring(0, [math]::Min(8, $w.SessionId.Length)))、$($kick.busyMinutes) 分の内に作業の記録がある。ほか $($busy.Working.Count - 1) 件$(Get-SelfSessionNote ([string]$w.SessionId))）" -Retry
         }
         if ($busy.Idle.Count -gt 0) {
             $idleNote = "。手が止まっているセッション $($busy.Idle.Count) 件は数えない（" + (($busy.Idle | Group-Object State | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' ') + '）'

@@ -577,6 +577,11 @@ try {
     [IO.File]::WriteAllText($sFile, "$recUser`n$recTool`n", $utf8)
     $k3 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
     Check 'ほかのセッションが動いていれば見送る（ツールの呼び出し中）' ($k3.Text -match 'SKIP ほかのセッションが動いている') $k3.Text
+    $selfSaved = $env:CLAUDE_CODE_SESSION_ID; $env:CLAUDE_CODE_SESSION_ID = 's'
+    $k3s = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+    $env:CLAUDE_CODE_SESSION_ID = $selfSaved
+    Check '呼び出し元のセッション自身なら、その旨を添える' ($k3s.Text -match 'SKIP ほかのセッションが動いている.*呼んだセッション自身') $k3s.Text
+    Check '別のセッションには添えない' ($k3.Text -notmatch '呼んだセッション自身') $k3.Text
     [IO.File]::WriteAllText($sFile, "$recUser`n$recTool`n$recDone`n$recNote`n", $utf8)
     $k3b = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
     Check '入力待ちのセッションは数えない（あとに付いた通知は飛ばす）' ($k3b.Text -match 'KICK work' -and $k3b.Text -match 'waiting-input=1') $k3b.Text
