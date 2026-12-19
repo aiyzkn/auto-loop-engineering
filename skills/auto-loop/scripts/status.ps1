@@ -41,6 +41,7 @@ $rows = foreach ($t in $tasks) {
     if ($t.paused) { $flag = (@($flag, 'paused') | Where-Object { $_ }) -join ',' }
     if ($t.keepSession) { $flag = (@($flag, 'keep') | Where-Object { $_ }) -join ',' }
     if ($t.chrome) { $flag = (@($flag, 'chrome') | Where-Object { $_ }) -join ',' }
+    if ($t.computerUse) { $flag = (@($flag, 'computer') | Where-Object { $_ }) -join ',' }
     $ds = Get-DependencyState $t $allForDeps
     if ($ds.StartBlocked -and $t.status -in @('ready', 'draft')) { $flag = (@($flag, 'deps') | Where-Object { $_ }) -join ',' }
     # 転記漏れ・読めない回答の行（未完了のタスクだけ本文を読む。20261210-answer-lint）
@@ -54,7 +55,7 @@ $rows = foreach ($t in $tasks) {
     [pscustomobject]@{
         project = $t.project; id = $t.id; status = $t.status; stage = $t.stage; priority = $t.priority; order = $t.order
         assignee = $t.assignee; claimedBy = $t.claimedBy; ageHours = $age; flag = $flag; title = $t.title
-        created = $t.created; paused = $t.paused; keepSession = $t.keepSession; chrome = $t.chrome
+        created = $t.created; paused = $t.paused; keepSession = $t.keepSession; chrome = $t.chrome; computerUse = $t.computerUse
         questionWarnings = $qw
         depends = $t.depends; dependsBlocked = [bool]($ds.StartBlocked -and $t.status -in @('ready', 'draft')); dependsNote = (@($ds.Notes) + @($ds.Warnings)) -join ' / '
         sort = $(if ($order.ContainsKey($t.status)) { $order[$t.status] } else { 9 })

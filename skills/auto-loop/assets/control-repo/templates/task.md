@@ -13,6 +13,7 @@ heartbeat_at:
 paused:
 keep_session:
 chrome:
+computer_use:
 depends:
 source: {{source}}
 created: {{now}}
