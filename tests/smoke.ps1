@@ -457,6 +457,34 @@ try {
     $cc = Run 'a' 'chrome-check.ps1' @('-SessionId', 'no-such-session', '-Start')
     Check 'chrome-check.ps1: 担当に chrome のタスクが無いセッションでは off（Chrome に触れない）' ($cc.Code -eq 0 -and $cc.Text -match '^off chrome=- tasks=') $cc.Text
 
+    # Claude Desktop への引き継ぎ（computer_use。20261219-computer-use-handover）。実物の Desktop は開かない
+    $u1 = Get-DesktopHandoverUrl 'C:\r\loop control' '20261219-x'
+    $u2 = Get-DesktopHandoverUrl '' '20261219-x'
+    $u3 = Get-DesktopHandoverUrl 'C:\r' '20261219-x' 'abc-123'
+    Check 'Desktop の URL: code/new に folder と q（/auto-loop resume <ID>）を符号化して入れる。Session なら resume' (
+        $u1 -eq 'claude://code/new?folder=C%3A%5Cr%5Cloop%20control&q=%2Fauto-loop%20resume%2020261219-x' -and
+        $u2 -eq 'claude://code/new?q=%2Fauto-loop%20resume%2020261219-x' -and $u3 -eq 'claude://resume?session=abc-123') "$u1 / $u2 / $u3"
+    $dt = @(
+        @('d-doing', $true, $false, 'doing', '', 'me'), @('d-cmd', $true, $false, 'waiting', 'command', 'me'), @('d-ans', $true, $false, 'waiting', 'answer', 'me'),
+        @('d-pause', $true, $true, 'doing', '', 'me'), @('d-other', $true, $false, 'doing', '', 'you'), @('d-plain', $false, $false, 'doing', '', 'me'), @('d-ready', $true, $false, 'ready', '', '')
+    ) | ForEach-Object { [pscustomobject]@{ id = $_[0]; computerUse = $_[1]; paused = $_[2]; status = $_[3]; wait = $_[4]; claimedBy = $_[5] } }
+    $dts = @(Get-DesktopHandoverTargets $dt 'me' | ForEach-Object { $_.id }) -join ','
+    Check 'Desktop で続けるタスク: 自分の担当の computer_use で doing か waiting（wait: command）。一時停止・ほかの担当・ready は除く' ($dts -eq 'd-doing,d-cmd') $dts
+    $saveHome = $env:AUTO_LOOP_HOME; $env:AUTO_LOOP_HOME = Join-Path $root 'home-desktop'
+    try {
+        $due0 = Test-DesktopHandoverDue 'd-doing' 12
+        $sp = Get-DesktopHandoverStatePath 'd-doing'; New-Item -ItemType Directory -Force (Split-Path -Parent $sp) | Out-Null
+        [IO.File]::WriteAllText($sp, (@{ task = 'd-doing'; openedAt = (Get-Date).AddHours(-2).ToString('o') } | ConvertTo-Json), $utf8)
+        $due1 = Test-DesktopHandoverDue 'd-doing' 12; $due2 = Test-DesktopHandoverDue 'd-doing' 1
+        $dry = Open-DesktopHandover 'd-doing' 'claude://code/new' -DryRun
+    }
+    finally { $env:AUTO_LOOP_HOME = $saveHome }
+    Check 'Desktop の下書きは、記録が無いか desktopHandoverHours を過ぎたときだけ開き直す。DryRun は開かない' ($due0 -and -not $due1 -and $due2 -and $dry -in @('would', 'unsupported')) "$due0 $due1 $due2 $dry"
+    $kD = Get-KickConfig ([pscustomobject]@{ kick = [pscustomobject]@{} })
+    Check 'kick.desktopHandover の既定は有効・12 時間' ($kD.desktopHandover -eq $true -and [double]$kD.desktopHandoverHours -eq 12)
+    $dhr = Run 'a' 'desktop-handover.ps1' @()
+    Check 'desktop-handover.ps1: 対象が無ければ none（Desktop に触れない）' ($dhr.Code -eq 0 -and $dhr.Text.Trim() -eq 'none') $dhr.Text
+
     # 上限・再起動のあとの再開で --chrome を付けるか（引数を記録するだけの claude の代役と、答えを返すだけの chrome-check の代役で確かめる）
     if ($IsWindows) {
         $rs = Join-Path $root 'resume'; New-Item -ItemType Directory -Force $rs | Out-Null
