@@ -43,6 +43,7 @@
 | 自動再開したセッションの見張り: 本番の上限からの再開のあと、`kick.ps1` が見張りを付け、判断待ち・完了で閉じる。`auto-loop` 以外の作業の再開は閉じない | 上限からの再開のあとの `[kick] 再開したセッション … 見張りを付けた` と `[close-watch]` の行 |
 | 自動起動: `keep_session` のセッションが `doing` のまま入力待ちになったとき、`keepIdleMinutes` のあとの起動が `--chrome` で新しいセッションを起こし、担当の印が移り、前のセッションが閉じる。前のセッションが開いている間に、新しいセッションが Chrome につながるか（判断と印の移動は smoke で確かめた） | `logs/auto-loop.log` の `[kick] 起こした: … 保つセッションの手が止まった=<ID>`、`[claim] … 印のセッション … は手放している（keep-idle）`、`[close-watch] 閉じた` の行と、タスクファイルのログ |
 | 自動起動・再開: PC の再起動のあと（Chrome が動いていない）に、`chrome: true` のタスクのセッションが `--chrome` で始まり、Chrome が起動して拡張機能につながる（起動の処理と、起動後に開いていたセッションからつながることは 2026-12-17 に確かめた。起動・再開の一連は未確認） | `logs/auto-loop.log` の `[chrome] Chrome を起動した`、再開のウィンドウの `Claude in Chrome を有効にします`、セッションの `tabs_context_mcp` の結果 |
+| Claude Desktop への引き継ぎ: `computer_use` のタスクを `waiting`（`wait: command`）にしたあとの自動起動で、Desktop の Code の下書きが指令リポジトリのフォルダーと `/auto-loop resume <ID>` で開き、送信するとそのセッションで Computer use のツールが使え、`claim` が継続になる（下書きが自動で送られるか、Desktop の版で URL の経路が変わらないかも） | `computer_use` のタスクを `waiting`（`wait: command`）にして `kick.ps1` を動かし、Desktop の画面と、ログの `desktop` の行・`state/desktop-handover/<ID>.json` を見る |
 | 自動起動: 上限の解除待ちのとき（復帰タスクが登録されている）に見送る | 上限で止まった状態で `kick.ps1 -DryRun` を実行し、`SKIP 上限の解除待ち` が出ること |
 | 自動起動: 復帰タスクが無いまま上限で止まっているとき（手でスリープ解除した・対象外のセッション）に、セッションの記録から見送る | 上限で止まった状態で復帰タスクを無効にし（または `auto-resume-global` の対象外のフォルダで止め）、`kick.ps1 -DryRun` で `SKIP 上限の解除待ち（セッションの記録: …` が出ること。解除のあと、普通の応答が書かれたら見送らなくなること |
 | 手が空いたときの作業を 1 件、定義から起票して行い、`最終実施:` が書き換わる | 通常のタスクが無い状態で `/auto-loop next` を実行する |

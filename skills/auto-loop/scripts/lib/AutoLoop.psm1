@@ -261,6 +261,7 @@ function Get-LoopTasks {
                     claimedBy = & $get 'claimed_by'
                     heartbeat = & $get 'heartbeat_at'
                     updated   = & $get 'updated'
+                    wait      = & $get 'wait'        # waiting のときの待ちの種類（spec / approval / command / answer）
                     title     = & $get 'title'
                     depends   = & $get 'depends'     # 依存（ConvertFrom-DependsText）
                     claimedAt = & $get 'claimed_at'
@@ -552,6 +553,8 @@ function Get-KickConfig {
         chromePath           = ''       # chrome.exe の場所。空なら既定の場所・レジストリの App Paths から探す
         chromeArgs           = @()      # Chrome に渡す引数。拡張機能を入れたプロファイルが既定でないときに使う（例 '--profile-directory=Profile 1'）
         prompt               = ''       # 最初に送る指示。空なら既定（/auto-loop next）
+        desktopHandover      = $true    # computer_use のタスク（自分の担当の doing、または waiting かつ wait: command）があれば、Claude Desktop の Code の下書き（/auto-loop resume <ID>）を開く（desktop-handover.ps1。Windows だけ）
+        desktopHandoverHours = 12       # 同じタスクのために Desktop の下書きを開き直すまでの時間
     }
     if ($Config.PSObject.Properties.Name -contains 'kick' -and $Config.kick) {
         foreach ($p in $Config.kick.PSObject.Properties) { if ($k.Contains($p.Name) -and $null -ne $p.Value) { $k[$p.Name] = $p.Value } }
@@ -631,6 +634,64 @@ function Start-ChromeIfNeeded {
         return 'started'
     }
     catch { Write-LoopLog 'chrome' "Chrome を起動できなかった: $($_.Exception.Message)"; return 'failed' }
+}
+
+# ---- Claude Desktop への引き継ぎ（computer_use のタスク）。20261219-computer-use-handover ----
+# Computer use は Claude Desktop のセッションでしか使えない。Desktop の URI スキーム claude:// で、Code の新しい下書きを開く
+# （code/new: folder = 作業フォルダー、q = 最初の指示。Desktop 19.39161 の app.asar で確かめた。指示は下書きに入り、送信は利用者が押す〈推測〉）。
+# Session を渡すと、CLI のセッションを Desktop に取り込む resume の URL にする（会話の文脈ごと続けるとき）
+function Get-DesktopHandoverUrl {
+    param([string]$Folder, [string]$Task, [string]$Session = '')
+    if ($Session) { return 'claude://resume?session=' + [uri]::EscapeDataString($Session) }
+    $q = [uri]::EscapeDataString("/auto-loop resume $Task")
+    if (-not $Folder) { return "claude://code/new?q=$q" }
+    return 'claude://code/new?folder=' + [uri]::EscapeDataString($Folder) + "&q=$q"
+}
+
+# Desktop で続けてほしい computer_use のタスク: 自分の担当で、doing（エージェントの番）か、waiting かつ wait: command（Desktop のセッションを頼んで待っている）。
+# 一時停止・終わったものは除く。着手前の ready は含めない（Desktop のセッションの /auto-loop next が選ぶ）
+function Get-DesktopHandoverTargets {
+    param($Tasks, [string]$Me)
+    return @($Tasks | Where-Object {
+            $_.computerUse -and -not $_.paused -and $_.claimedBy -eq $Me -and
+            ($_.status -eq 'doing' -or ($_.status -eq 'waiting' -and [string]$_.wait -eq 'command'))
+        })
+}
+
+function Get-DesktopHandoverStatePath {
+    param([string]$Task)
+    return (Join-Path (Join-Path (Get-LoopHome) 'state/desktop-handover') "$Task.json")
+}
+
+# 前に Desktop の下書きを開いてから Hours 時間が経ったか（記録が無ければ真）。Now は試験用
+function Test-DesktopHandoverDue {
+    param([string]$Task, [double]$Hours = 12, [datetime]$Now = (Get-Date))
+    $p = Get-DesktopHandoverStatePath $Task
+    if (-not (Test-Path -LiteralPath $p)) { return $true }
+    try {
+        $j = Get-Content -LiteralPath $p -Raw -Encoding utf8 | ConvertFrom-Json
+        $at = [datetime]::Parse([string]$j.openedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+        return (($Now - $at).TotalHours -ge $Hours)
+    }
+    catch { return $true }
+}
+
+# Desktop の下書きを開き、開いた記録を書く。結果: opened / failed / unsupported（Windows 以外）。DryRun なら開かずに would を返す。失敗しても投げない
+function Open-DesktopHandover {
+    param([string]$Task, [string]$Url, [switch]$DryRun)
+    if (-not $IsWindows) { return 'unsupported' }
+    if ($DryRun) { return 'would' }
+    try {
+        Start-Process $Url
+        $p = Get-DesktopHandoverStatePath $Task
+        $dir = Split-Path -Parent $p
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $body = [ordered]@{ task = $Task; openedAt = (Get-Date).ToString('o'); url = $Url } | ConvertTo-Json
+        [IO.File]::WriteAllText($p, $body + "`n", [Text.UTF8Encoding]::new($false))
+        Write-LoopLog 'desktop' "Claude Desktop の下書きを開いた（$Task）: $Url"
+        return 'opened'
+    }
+    catch { Write-LoopLog 'desktop' "Claude Desktop を開けなかった（$Task）: $($_.Exception.Message)"; return 'failed' }
 }
 
 # セッションが担当している（この PC の進行中の印がある）タスクのうち、chrome: true のものの ID。一時停止・終わったものは除く

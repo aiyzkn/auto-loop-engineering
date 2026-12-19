@@ -61,6 +61,7 @@ PC（とエージェント）ごとに 1 回行う。何度行っても安全（
    | `chromePath` | 空 | `chrome.exe` の場所。空なら自動で探す |
    | `chromeArgs` | 空 | Chrome に渡す引数の配列。拡張機能を入れたプロファイルが既定でないとき（例 `["--profile-directory=Profile 1"]`） |
    | `prompt` | 空 | 最初に送る指示（空なら既定の「`/auto-loop next` を実行」） |
+   | `desktopHandover` / `desktopHandoverHours` | `true` / `12` | Computer use が要るタスク（`computer_use`）で、自分の担当の `doing`、または `waiting` かつ `wait: command` のものがあれば、Claude Desktop の Code の下書き（指令リポジトリのフォルダー・`/auto-loop resume <ID>`）を開く（Windows だけ。`desktop-handover.ps1`）。同じタスクは指定の時間に 1 回、一度に 1 件 |
 
    起こさなかった理由は `~/.claude/auto-loop/logs/auto-loop.log` の `[kick]` の行に残る
 
