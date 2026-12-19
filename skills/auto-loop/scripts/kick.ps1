@@ -374,6 +374,10 @@ $allTasks = @(Get-LoopTasks $cfg)
 # 一時停止（paused）のタスクは、やることに数えない（着手・再開・即時実行のどれでも起こさない）
 $tasks = @($allTasks | Where-Object { -not $_.paused })
 $pausedCount = @($allTasks | Where-Object { $_.paused -and $_.status -notin @('done', 'dropped', 'archived') }).Count
+# Claude Desktop の Computer use が要るタスク（computer_use）は、自動起動の CLI のセッションでは進められないので、やることに数えない
+# （利用者が Claude Desktop で Computer use を有効にしたセッションを開き、/auto-loop resume で続ける。AGENTS.md「Computer use が要るタスク」）
+$computerUseCount = @($tasks | Where-Object { $_.computerUse -and $_.status -notin @('done', 'dropped', 'archived') }).Count
+$tasks = @($tasks | Where-Object { -not $_.computerUse })
 $repo = [string]$cfg.controlRepoPath
 # keep_session のタスクで、印のセッションがまだ続けているものは、そのセッションに任せる（新しいセッションを起こして取り合わない）。
 # 手を止めたまま kick.keepIdleMinutes 分を過ぎたものは手放したとみなし、ふつうの担当中のタスクとして数える（誰も進めない時間を作らない）
@@ -404,12 +408,13 @@ $depAll = @(Get-LoopTasks $cfg -IncludeArchive)
 $ready = @($tasks | Where-Object { $_.status -eq 'ready' -and -not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee) -and -not (Get-DependencyState $_ $depAll).StartBlocked })
 $inbox = Get-InboxSummary $cfg
 $urgent = @($ready | Where-Object { $_.priority -eq 'urgent' }).Count + $inbox.Urgent
-$summary = "doing=$($doing.Count) 回答あり=$($answered.Count)$(if ($mergedIds.Count) { "（うちマージ済み=$($mergedIds -join ',')）" }) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent$(if ($pausedCount) { " 一時停止=$pausedCount" })$(if ($heldByKept.Count) { " 保つセッションが担当=$($heldByKept -join ',')" })$(if ($keptIdle.Count) { " 保つセッションの手が止まった=$($keptIdle -join ',')" })"
+$summary = "doing=$($doing.Count) 回答あり=$($answered.Count)$(if ($mergedIds.Count) { "（うちマージ済み=$($mergedIds -join ',')）" }) ready=$($ready.Count) 受付=$($inbox.Count) 緊急=$urgent$(if ($pausedCount) { " 一時停止=$pausedCount" })$(if ($computerUseCount) { " ComputerUse=$computerUseCount" })$(if ($heldByKept.Count) { " 保つセッションが担当=$($heldByKept -join ',')" })$(if ($keptIdle.Count) { " 保つセッションの手が止まった=$($keptIdle -join ',')" })"
 
 # 即時実行でタスクの指定があれば、そのタスクが着手・再開できるものかを見る（できなければ印を消して見送る）
 $reqTask = ''
 if ($script:request -and $script:request.task) {
     if (@($allTasks | Where-Object { $_.id -eq [string]$script:request.task -and $_.paused }).Count) { Skip "即時実行の指定のタスク $($script:request.task) は一時停止中（paused）" }
+    if (@($allTasks | Where-Object { $_.id -eq [string]$script:request.task -and $_.computerUse }).Count) { Skip "即時実行の指定のタスク $($script:request.task) は Computer use が要る（computer_use。Claude Desktop のセッションで /auto-loop resume する）" }
     $rt = @($tasks | Where-Object { $_.id -eq [string]$script:request.task -and $_.status -notin @('done', 'dropped', 'archived', 'draft') })
     $rt = @($rt | Where-Object { $_.claimedBy -eq $me -or (-not $_.claimedBy -and (Test-LoopAssignee $me $_.assignee)) })
     if ($rt.Count -eq 0) { Skip "即時実行の指定のタスク $($script:request.task) は、自分が着手・再開できるものでない（無い・完了・ほかの担当・assignee が違う）" }

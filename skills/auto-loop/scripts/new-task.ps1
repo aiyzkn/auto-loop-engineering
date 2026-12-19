@@ -18,7 +18,8 @@ param(
     [string]$Assignee = 'any',
     [string]$Request = '',
     [string]$RequestFile = '',
-    [switch]$Chrome   # Claude in Chrome が要るタスク（chrome: true。自動起動はこのタスクのためのセッションだけ --chrome で起こす）
+    [switch]$Chrome,   # Claude in Chrome が要るタスク（chrome: true。自動起動はこのタスクのためのセッションだけ --chrome で起こす）
+    [switch]$ComputerUse   # Claude Desktop の Computer use が要るタスク（computer_use: true。自動起動はこのタスクのためにセッションを起こさない）
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'lib/AutoLoop.psm1') -Force
@@ -64,6 +65,12 @@ if ($Chrome) {
     if ($text -match '(?m)^chrome:.*$') { $text = $text -replace '(?m)^chrome:.*$', 'chrome: true' }
     elseif ($text -match '(?m)^keep_session:.*$') { $text = $text -replace '(?m)^(keep_session:.*)$', "`$1`nchrome: true" }
     else { $text = $text -replace '(?m)^(status:.*)$', "`$1`nchrome: true" }
+}
+if ($ComputerUse) {
+    # ひな形に computer_use: の行が無い（古い指令リポジトリ）ときは、chrome: の次（それも無ければ status: の次）に足す
+    if ($text -match '(?m)^computer_use:.*$') { $text = $text -replace '(?m)^computer_use:.*$', 'computer_use: true' }
+    elseif ($text -match '(?m)^chrome:.*$') { $text = $text -replace '(?m)^(chrome:.*)$', "`$1`ncomputer_use: true" }
+    else { $text = $text -replace '(?m)^(status:.*)$', "`$1`ncomputer_use: true" }
 }
 
 New-Item -ItemType Directory -Force (Join-Path $projDir 'tasks') | Out-Null

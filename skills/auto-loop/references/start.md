@@ -16,6 +16,7 @@
 4. **着手前の確認をする。** [preflight.md](preflight.md) の手順。NG が残るうちは、その NG に関わる作業に入らない
    - `chrome: true` のタスクは、Chrome のツール（`tabs_context_mcp` など）でつながるかも確かめる。つながらなければ `pwsh -NoProfile -File <scripts>/chrome-check.ps1 -Start`（Chrome が動いていなければ起動する）のあとで確かめ直し、それでもつながらなければ `status: waiting`・`wait: command` にして、「Chrome を起動し、拡張機能が Claude Code につながる状態にしてください」と質問に書く（指令リポジトリの `AGENTS.md`「Chrome が要るタスク」）。Chrome を無効にして起こされたセッションは、`chrome` のタスクに着手しない
    - 作業の途中でブラウザの操作が要ると分かったら、`chrome: true` を付けて、ログに理由を残す
+   - `computer_use: true` のタスクは、Computer use のツール（`mcp__computer-use__*` など）があるかを確かめる。無ければ着手しない（Claude Desktop で Computer use を有効にしたセッションに任せる。指令リポジトリの `AGENTS.md`「Computer use が要るタスク」）。作業の途中でデスクトップのアプリの操作が要ると分かったら、`computer_use: true` を付けて、ログに理由を残し、Computer use に依存しない部分を進めてから `status: waiting`・`wait: command` にする
 5. **目的と完了条件を固める。** 「目的と完了条件」が空・あいまいなら、原文と照らして書き、利用者に確かめる。確かめられないときは、解釈を「未確認・推測」に書いて進める
 6. **計画を書く。** タスクファイルの「計画」に、ステップをチェックボックスで書く
    - PR / MR は、関心ごとごとに小さく分ける。積む順を決める

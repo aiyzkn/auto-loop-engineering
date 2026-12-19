@@ -269,6 +269,8 @@ function Get-LoopTasks {
                     keepSession = Test-FrontMatterFlag (& $get 'keep_session')
                     # Claude in Chrome が要るタスク（自動起動は、このタスクのためのセッションだけ --chrome で起こす）
                     chrome      = Test-FrontMatterFlag (& $get 'chrome')
+                    # Claude Desktop の Computer use が要るタスク（CLI のセッションでは進められない。自動起動は、このタスクのためにセッションを起こさない）
+                    computerUse = Test-FrontMatterFlag (& $get 'computer_use')
                     archived  = ($sub -in @('archive', 'archived'))   # 保管済み（tasks/ の外）
                     path      = $f.FullName
                 }
