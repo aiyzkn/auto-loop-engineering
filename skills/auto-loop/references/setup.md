@@ -73,6 +73,23 @@ PC（とエージェント）ごとに 1 回行う。何度行っても安全（
    - 2 台目以降の PC では不要（ページは PC に依らない）。PC の状況（`state/pcs/`）をページに出すには、7 の自動起動を有効にする
 9. **確かめる。** `pwsh -NoProfile -File <scripts>/preflight.ps1` を実行し、NG があれば直し方を示す
 
+## Computer use のタスクを送信まで自動で進めるとき（任意）
+
+`kick.desktopHandover` が開くのは Claude Desktop の**下書きまで**で、送信（Enter）は利用者が押す（2026-12-19 に実機で確かめた。Desktop 19.39161.4.0 の `claude://code/new` が受け取る引数は `q`・`folder`・`file`・`ssh_*`・`environment`・`runner_pool` だけで、自動で送る引数は無い）。送信まで自動にしたいときは、**Claude Desktop のスケジュール済みタスク**を利用者が一度だけ作る。実行のたびに、指示を送った状態の新しい Code のセッションが始まる。
+
+1. Claude Desktop を開き、Code のスケジュール済みタスクを新しく作る。フォルダーは指令リポジトリ、間隔は 1 時間ごと（例）、権限のモードは利用者が選ぶ
+2. 指示（プロンプト）は次のとおり
+
+   ```text
+   auto-loop の Desktop の定期実行です。Computer use のツールがあるかを確かめ、無ければ何もせずに終えてください。あれば、pwsh -NoProfile -File ~/.claude/skills/auto-loop/scripts/status.ps1 -Json で、自分の担当で computer_use: true のタスク（doing、または waiting かつ wait: command。paused を除く）を探し、あれば 1 件だけ /auto-loop resume <タスク ID> を、人が見ていない前提（next.md の「人が見ていないとき」）で行ってください。無ければ何もせずに終えてください。
+   ```
+
+3. 下書きとの二重を避けるため、`config.json` の `kick.desktopHandover` を `false` にする
+
+- エージェントは、スケジュール済みタスクを作らない・`scheduled-tasks.json` などのファイルを書かない。Desktop は作成に承認のカードを求め、これらのファイルはセッションからの書き込みを守る一覧に入っている（app.asar で確かめた）。`claude://scheduled-task/...` の URL は画面を開くだけで、実行はしない
+- 未確認: スケジュール済みタスクのセッションで Computer use のツールが使えるか（アプリの許可のクリックは、初回は利用者に残る〈推測〉）。Desktop が閉じている・PC がスリープのときに実行されるか。この PC で新しいローカルのタスクを作れるか（Desktop の版によっては、新しいタスクはクラウドで動く〈app.asar の文言から推測〉）
+- 採らない案: `SendKeys` などで Enter を送る（前面の別のウィンドウに入力される恐れがある）
+
 ## 案件を足すとき
 
 1. 指令リポジトリの `templates/project.md` を `projects/<案件>/project.md` に写し、利用者に聞きながら埋める。「リポジトリ」の表（ホスト・リポジトリ・アカウント・本流のリモート・基準ブランチ）は、手元の clone があれば `git remote -v` で**実物を確かめて**書く。リモートが複数あるときは、どれが本流かを利用者に確かめる
