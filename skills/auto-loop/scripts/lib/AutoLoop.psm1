@@ -67,6 +67,23 @@ function Write-LoopText { param([string]$Path, [string]$Text) [IO.File]::WriteAl
 
 $script:FrontMatterRx = [regex]::new('\A(﻿?---\r?\n)(.*?)(\r?\n---[ \t]*(?:\r?\n|\z))', 'Singleline')
 
+# フロントマターの値の囲み（YAML の "…" と '…'）を外す。囲みの形になっていない値は、そのまま返す（囲みの無い古いファイルも読む）
+function ConvertFrom-FrontMatterScalar {
+    param([AllowEmptyString()][string]$Value)
+    $v = $Value.Trim()
+    if ($v -match '^"((?:[^"\\]|\\.)*)"$') { return ($Matches[1] -replace '\\(["\\])', '$1') }
+    if ($v -match "^'((?:[^']|'')*)'$") { return $Matches[1].Replace("''", "'") }
+    return $v
+}
+
+# フロントマターに書く値にする。そのまま書くと YAML として読めない値（「: 」を含む件名・依存など）だけを "…" で囲む
+# （GitHub の画面が「Error in user YAML」を出す。20261223-frontmatter-yaml）。ダッシュボードの quoteValue（parse.js）と同じ
+function ConvertTo-FrontMatterScalar {
+    param([AllowEmptyString()][string]$Value)
+    if ($Value -notmatch ':(?:\s|$)|\s#|^[\[\]{}&*!|>''"%@`,#]|^[-?](?:\s|$)') { return $Value }
+    return '"' + ($Value -replace '([\\"])', '\$1') + '"'
+}
+
 # フロントマターは「キー: 値」の 1 行だけを扱う（入れ子・複数行は使わない）
 function Get-FrontMatter {
     param([string]$Text)
@@ -74,7 +91,7 @@ function Get-FrontMatter {
     $m = $script:FrontMatterRx.Match($Text)
     if (-not $m.Success) { return $h }
     foreach ($line in ($m.Groups[2].Value -split '\r?\n')) {
-        if ($line -match '^([A-Za-z_][\w-]*):[ \t]*(.*)$') { $h[$Matches[1]] = $Matches[2].Trim().Trim('"') }
+        if ($line -match '^([A-Za-z_][\w-]*):[ \t]*(.*)$') { $k = $Matches[1]; $h[$k] = ConvertFrom-FrontMatterScalar $Matches[2] }
     }
     return $h
 }
@@ -85,7 +102,7 @@ function Set-FrontMatterValue {
     if (-not $m.Success) { throw 'フロントマター（先頭の --- で囲んだ部分）がありません' }
     $body = $m.Groups[2].Value
     $nl = if ($m.Groups[1].Value.EndsWith("`r`n")) { "`r`n" } else { "`n" }
-    $line = if ($Value -eq '') { "${Key}:" } else { "${Key}: $Value" }
+    $line = if ($Value -eq '') { "${Key}:" } else { "${Key}: $(ConvertTo-FrontMatterScalar $Value)" }
     $rx = [regex]::new('(?m)^' + [regex]::Escape($Key) + ':.*?(?=\r?$)')
     if ($rx.IsMatch($body)) { $body = $rx.Replace($body, $line.Replace('$', '$$'), 1) }
     else { $body = $body + $nl + $line }

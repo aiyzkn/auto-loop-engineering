@@ -60,6 +60,7 @@ $map = [ordered]@{ '{{id}}' = $id; '{{title}}' = ($Title -replace '\r?\n', ' ');
     '{{priority}}' = $Priority; '{{source}}' = $Source; '{{assignee}}' = $Assignee; '{{now}}' = $now; '{{agent}}' = [string]$cfg.agentId; '{{request}}' = $Request.Trim()
 }
 foreach ($k in $map.Keys) { $text = $text.Replace($k, [string]$map[$k]) }
+$text = Set-FrontMatterValue $text 'title' $map['{{title}}']   # 「: 」などを含む件名は囲む（ひな形の囲みの有無によらない）
 if ($Chrome) {
     # ひな形に chrome: の行が無い（古い指令リポジトリ）ときは、keep_session: の次（それも無ければ status: の次）に足す
     if ($text -match '(?m)^chrome:.*$') { $text = $text -replace '(?m)^chrome:.*$', 'chrome: true' }
