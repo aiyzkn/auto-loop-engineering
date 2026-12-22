@@ -40,7 +40,7 @@
 ```
 skills/auto-loop/                 スキル（そのまま ~/.claude/skills/ に置ける）
   SKILL.md                        入口。サブコマンドごとに references/ を読む
-  references/                     setup / status / intake / start / next / preflight / checkpoint / resume / delegate / finish
+  references/                     setup / status / intake / start / next / preflight / checkpoint / resume / delegate / finish / pause
   scripts/                        PowerShell 7 のスクリプト（下の表）
   assets/control-repo/            指令リポジトリのひな形
 skills/auto-resume-global/        上限の解除時刻に PC を起こして再開するスキル（正本。yzkn/skills に配布）
@@ -60,11 +60,17 @@ tests/smoke.ps1                   スクリプトの通し試験（一時フォ�
 | `status.ps1` | 全案件の状態の要約 |
 | `new-task.ps1` | タスクファイルの作成 |
 | `claim.ps1` | 担当の主張・印・解放・引き継ぎ |
+| `answer.ps1` | 会話で受けた利用者の回答を、タスクファイルの「利用者への質問と回答」に決まった形で転記する。未回答が無くなれば `waiting` から `doing` に戻して送る |
 | `sync.ps1` | 指令リポジトリの同期（コミット → 取り込み → 送信） |
 | `pause.ps1` | エージェントの一時停止（`state/pause.json`。全 PC・クラウド）の設定（`-Days`・`-Until`）・解除（`-Off`）・表示。止めている間は自動起動・上限からの再開・クラウドの起票が動かない |
 | `kick.ps1` / `kick-session.ps1` | 起動時（ログオン時）・スリープ解除時（と、設定すれば一定間隔・週の上限の解除時刻）に、手を動かしているセッションが無く、やることがあれば新しいウィンドウでセッションを起こす（`install.ps1 -EnableKick` で有効にしたときだけ。Windows 専用。判断だけを見るのは `kick.ps1 -DryRun`） |
+| `kick-poll.ps1` | `kick.pollMinutes` 分ごと（既定 3 分）の見回り。ダッシュボードの即時実行の印があれば `kick.ps1` を呼ぶ。ほかに、PC の状況の更新、完了から日が経ったタスクのアーカイブ、依存の条件を満たしたタスクの完了を行う（`install.ps1 -EnableKick` で登録する。Claude は使わない） |
 | `close-watch.ps1` | 自動起動・自動再開したセッションの見張り。入力待ちになり、担当したタスクが判断待ち・完了などになったら、セッションを終わらせてウィンドウを閉じる（`kick-session.ps1`・`kick.ps1` が、ウィンドウを出さずに起動する） |
 | `hold-awake.ps1` | 指定した分だけ PC のスリープを止める。`kick-poll.ps1` が、作業中のセッションがあるときに見回りのたびに起動し直す（`kick.holdAwake`。Claude Code は作業中でもスリープを止めないため） |
+| `chrome-check.ps1` | Claude in Chrome のために、Chrome が動いているかを確かめる。`-Start` なら、動いていないときに起動する（拡張機能がつながったかまでは分からない） |
+| `desktop-handover.ps1` | Computer use が要るタスク（`computer_use`）を Claude Desktop に引き継ぐ。`/auto-loop resume <タスク ID>` を入れる下書きの URL を出し、`-Open` なら開く |
+| `pc-sleep-note.ps1` | スリープの予定と入った時刻を PC の状況に書く。`auto-resume-global` の `sleep-prompt.ps1` が呼ぶ |
+| `statusline-usage.ps1` | Claude Code のステータスラインに挟み、利用率（5 時間・週）を書き出す。表示は元のコマンドに任せる（`install.ps1 -CaptureUsage` で有効、`-NoCaptureUsage` で戻す） |
 
 ## Muse 専用のスキル（auto-loop-muse）
 
@@ -117,7 +123,7 @@ pwsh -NoProfile -File $HOME\.claude\skills\auto-loop\scripts\preflight.ps1
 
 ## 確かめたこと・確かめていないこと
 
-- スクリプトは `tests/smoke.ps1`（32 項目）で、起票・一覧・担当の主張・二重の主張の拒否・push の競り負け・引き継ぎ・主張の喪失の検出・解放と保管・同期の競合・着手前の確認を確かめています（Windows 11、PowerShell 7.1、手元の bare リポジトリ）
+- スクリプトは `tests/smoke.ps1`（2026-12-23 時点で 263 項目）で、起票・一覧・担当の主張・二重の主張の拒否・push の競り負け・引き継ぎ・主張の喪失の検出・解放と保管・同期の競合・着手前の確認を確かめています（Windows 11、PowerShell 7.1、手元の bare リポジトリ）
 - 実際の作業で通して使った記録は [docs/field-checks.md](docs/field-checks.md) に足していきます。まだ確かめていないことも、そこにあります
 
 ## ライセンス
