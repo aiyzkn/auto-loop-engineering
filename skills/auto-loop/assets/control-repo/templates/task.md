@@ -1,6 +1,6 @@
 ---
 id: {{id}}
-title: {{title}}
+title: "{{title}}"
 project: {{project}}
 status: ready
 stage: {{stage}}

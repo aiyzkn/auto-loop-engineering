@@ -96,6 +96,23 @@ try {
     Check '起票できる' ($n.Code -eq 0 -and (Test-Path (Join-Path $a $taskRel))) $n.Text
     $taskText = [IO.File]::ReadAllText((Join-Path $a $taskRel), $utf8)
     Check 'ひな形の置き換えが残っていない・原文がそのまま' ($taskText -notmatch '\{\{' -and $taskText.Contains('原文 $1 そのまま') -and -not $taskText.Contains("`r"))
+    Check '「: 」を含む件名は囲む（YAML として読める）・見出しには囲みを付けない' ($taskText -match '(?m)^title: "試験: 競合の確認"$' -and $taskText -match '(?m)^# 試験: 競合の確認$') $taskText
+    & {
+        Import-Module (Join-Path $scripts 'lib/AutoLoop.psm1') -Force
+        $fmText = "---`ntitle: x`n---`n"
+        $bad = @()
+        foreach ($v in @('a: b', '先行 全て 完了 → 開始: a, b', '末尾:', 'a #b', '"q" で始まる', "'q' で始まる", '[x] y', '- x', '@x', '`x`', 'a: "b" \ c $1')) {
+            $o = Set-FrontMatterValue $fmText 'title' $v
+            if ($o -notmatch '(?m)^title: ".*"$' -or (Get-FrontMatter $o)['title'] -cne $v -or (Set-FrontMatterValue $o 'title' $v) -cne $o) { $bad += "囲む: $v → $o" }
+        }
+        foreach ($v in @('ふつう', 'any', '2026-12-23T05:41:27+09:00', 'https://example.com/a:b', 'C#', '途中の "q" と末尾の "q"', '-5')) {
+            $o = Set-FrontMatterValue $fmText 'title' $v
+            if ($o -cne "---`ntitle: $v`n---`n" -or (Get-FrontMatter $o)['title'] -cne $v) { $bad += "囲まない: $v → $o" }
+        }
+        if ((Get-FrontMatter "---`ntitle: 記事: 古い件名`n---`n")['title'] -cne '記事: 古い件名') { $bad += '囲みの無い古い件名' }
+        if ((Get-FrontMatter "---`ntitle: 'it''s: x'`n---`n")['title'] -cne "it's: x") { $bad += "'…' の囲み" }
+        Check 'フロントマターの値: YAML として読めない値だけを囲み、読むと元に戻る' ($bad.Count -eq 0) ($bad -join "`n")
+    }
     $n2 = Run 'a' 'new-task.ps1' @('-Project', 'demo', '-Title', '2 件目', '-Slug', 'race')
     Check '同じ名前は -2 になる' ($n2.Text -match "OK $id-2")
     $n3 = Run 'a' 'new-task.ps1' @('-Project', 'nope', '-Title', 'x')

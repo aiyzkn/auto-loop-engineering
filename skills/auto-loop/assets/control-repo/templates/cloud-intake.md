@@ -49,7 +49,7 @@ Claude Code の定期のタスク（クラウド。旧 routines）に、この�
    - 担当: 「担当:」の行の値。無ければ any
    - 優先: 緊急 → urgent / 単独 → solo / 高 → high / 普通 → normal / 低 → low。無ければ normal
    - ID: <日本時間の日付 8 桁>-<件名から作る英小文字・数字・ハイフンの短い名前（40 字まで）>。projects/*/tasks/ と projects/*/archive/ のすべてに同じ名前があれば、-2、-3 … を付ける
-   - タスクファイル: templates/task.md を写し、{{id}} {{title}} {{project}} {{stage}} {{priority}} {{assignee}} を埋める。{{source}} は inbox、{{now}} はいまの時刻、{{agent}} は cloud-claude、{{request}} には件の本文（見出しの次の行から、次の「## 」の見出しの前まで）をそのまま写す
+   - タスクファイル: templates/task.md を写し、{{id}} {{title}} {{project}} {{stage}} {{priority}} {{assignee}} を埋める。ひな形の title の "…" は残す（件名に「: 」があると、囲まないと YAML として読めない。件名の中の " は \" と書く）。{{source}} は inbox、{{now}} はいまの時刻、{{agent}} は cloud-claude、{{request}} には件の本文（見出しの次の行から、次の「## 」の見出しの前まで）をそのまま写す
    - inbox.md から、その件（見出しから本文の終わりまで）を消す。ほかの部分（冒頭の案内・手が空いた時に実行するタスク・目印のコメント）は残す
 5. 起こしたタスクファイルと inbox.md を 1 つの commit にする。メッセージは「[cloud-claude] intake: <起こした ID をカンマ区切り>」
 6. git push origin main。拒否されたら git pull --rebase origin main をして、次を確かめてからもう一度 push する（2 回まで）
