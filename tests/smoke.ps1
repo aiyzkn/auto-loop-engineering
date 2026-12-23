@@ -1060,6 +1060,19 @@ try {
     $writeUsage = { param([double]$P5, [string]$At) [IO.File]::WriteAllText($usageFile, ([ordered]@{ capturedAt = $At; fiveHour = [ordered]@{ usedPercentage = $P5; resetsAt = $newReset5 }; sevenDay = [ordered]@{ usedPercentage = 41; resetsAt = $newReset5 } } | ConvertTo-Json -Depth 4), $utf8) }
     & $writeUsage 61.5 (& $isoNow 0)
     $cnt0 = (Gx $a @('rev-list', '--count', 'HEAD')).Text.Trim()
+    # 開いている PR / MR の収集は、自動処理の時刻（autoAt。先頭が変わるたびに進む）ではなく、前に集めた時刻で決める
+    $prsStamp = Join-Path $root 'home-a/state/open-prs.json'; $pollState = Join-Path $root 'home-a/state/kick-poll.json'
+    $pollBefore = if (Test-Path $pollState) { [IO.File]::ReadAllText($pollState, $utf8) } else { $null }
+    $nowIso = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+    [IO.File]::WriteAllText($pollState, (@{ head = (Gx $a @('rev-parse', 'origin/main')).Text.Trim(); checkedAt = $nowIso; autoAt = $nowIso } | ConvertTo-Json), $utf8)
+    $prsDue1 = Run 'a' 'kick-poll.ps1' @('-SkipSystemChecks', '-DryRun')
+    [IO.File]::WriteAllText($prsStamp, (@{ at = $nowIso } | ConvertTo-Json), $utf8)
+    $prsDue2 = Run 'a' 'kick-poll.ps1' @('-SkipSystemChecks', '-DryRun')
+    [IO.File]::WriteAllText($prsStamp, (@{ at = (Get-Date).AddMinutes(-11).ToString('yyyy-MM-ddTHH:mm:sszzz') } | ConvertTo-Json), $utf8)
+    $prsDue3 = Run 'a' 'kick-poll.ps1' @('-SkipSystemChecks', '-DryRun')
+    Check '開いている PR / MR: 自動処理の直後でも、前に集めてから 10 分経っていれば集める。集めた直後は集めない' ($prsDue1.Text -match 'MR: 集める時刻' -and $prsDue2.Text -notmatch 'MR: 集める時刻' -and $prsDue3.Text -match 'MR: 集める時刻') "$($prsDue1.Text)`n--`n$($prsDue2.Text)`n--`n$($prsDue3.Text)"
+    [IO.File]::WriteAllText($prsStamp, (@{ at = $nowIso } | ConvertTo-Json), $utf8)
+    if ($null -ne $pollBefore) { [IO.File]::WriteAllText($pollState, $pollBefore, $utf8) } else { Remove-Item $pollState -Force }
     $kpU1 = Run 'a' 'kick-poll.ps1' @('-SkipSystemChecks')
     $pcRawU = Get-Content $pcFile -Raw
     Check 'kick-poll: 利用率が変われば usage だけを書き換えて push する' ($pcRawU -match '"usedPercentage": 61\.5' -and (Gx $a @('log', '-1', '--format=%s')).Text.Trim() -eq '[pc-a-claude] pc-usage' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($kpU1.Text)`n$pcRawU"
