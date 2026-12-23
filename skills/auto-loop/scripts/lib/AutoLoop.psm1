@@ -722,7 +722,7 @@ function Open-DesktopHandover {
 function Get-SessionChromeTasks {
     param($Marks, $Tasks, [string]$SessionId)
     if (-not $SessionId) { return @() }
-    $ids = @($Marks | Where-Object { [string]$_.sessionId -eq $SessionId } | ForEach-Object { [string]$_.task })
+    $ids = @($Marks | Where-Object { $_.PSObject.Properties['sessionId'] -and [string]$_.sessionId -eq $SessionId } | ForEach-Object { [string]$_.task })
     return @($Tasks | Where-Object { $ids -contains $_.id -and $_.chrome -and -not $_.paused -and $_.status -notin @('done', 'dropped', 'archived') } | ForEach-Object { $_.id })
 }
 
@@ -763,7 +763,13 @@ function ConvertTo-LocalTime {
 #                 回ったコマンド・バックグラウンドのサブエージェント）があれば、その終わりを待っている（通知で自動で続く）ので working
 #                 （BackgroundTasks にその数。PendingTool も true にして、longToolMinutes まで待つ。依頼 20261205-loopkit-busy-bg-task）
 #   working       最後が user の入力・ツールの結果、またはツールを呼び出し中で、BusyMinutes 分の内に記録（サブエージェントの記録を含む）が書かれた
-#   stale         working の形だが、BusyMinutes 分より長く書かれていない（権限の確認待ち・異常終了など。長いツールの実行もここに入りうる）
+#   stale         working の形だが、BusyMinutes 分より長く書かれていない（権限の確認待ち・異常終了など）。
+#                 始まったツールの結果を待っている間（並列の一部だけ結果が返った形も含む）は、LongToolMinutes 分まで working のまま
+# ツールが始まったかは、Claude Code が書く call-started の行（toolUseId つき）で見分ける。結果の無い呼び出しに call-started が 1 つも無ければ、
+# まだ始まっていない（権限の確認待ちなど。NotStarted）とみなし、LongToolMinutes は使わない。すぐ終わる読み取りには call-started が付かないことが
+# あるが、付かないまま終わった呼び出しは最長 10 分だった（2.1.353〜2.1.357 の 74 セッションの実測。20261223-loopkit-stale-kick-claim）。
+# call-started の行が 1 つも無い記録（古い版・試験）では見分けられないので、始まっているとみなす
+# 自動圧縮（compact）の要約（isCompactSummary）は user の記録の形をしているが、利用者の入力ではないので飛ばす（入力待ちの間にも圧縮は起きる）
 # 利用者の入力ではない user の記録（サブエージェントの通知・isMeta など）と、サブエージェント側の記録（isSidechain）は飛ばす。
 # 記録の形は Claude Code の内部形式（2026-11 時点）。版が変わったら実物に合わせて直す
 # LastWrite は、本体の記録の最後の時刻つきの行（timestamp）の時刻と、サブエージェントの記録の更新時刻の遅いほう。
@@ -782,6 +788,7 @@ function Get-SessionActivity {
     }
     $state = 'empty'
     $stamp = $null
+    $compacted = $false # 圧縮の要約を飛ばしたか
     $limitReset = $null # 最後が上限の記録のときの解除時刻（記録に無ければ $null）
     $pending = $false   # 最後が assistant のツールの呼び出しで、結果がまだ無い（ツールの実行中・権限の確認待ち）
     $lines = Read-SessionTailLines $Path
@@ -794,6 +801,7 @@ function Get-SessionActivity {
         if ($r.PSObject.Properties['isSidechain'] -and $r.isSidechain) { continue }
         if ($r.type -eq 'user') {
             if ($r.PSObject.Properties['isMeta'] -and $r.isMeta) { continue }
+            if ($r.PSObject.Properties['isCompactSummary'] -and $r.isCompactSummary) { $compacted = $true; continue }
             if ($r.PSObject.Properties['origin'] -and $r.origin -and $r.origin.PSObject.Properties['kind'] -and $r.origin.kind -ne 'human') { continue }
             $c = if ($r.message) { $r.message.content } else { $null }
             if ($c -is [string] -and $c -match '^\s*<(task-notification|system-reminder)>') { continue }
@@ -812,6 +820,7 @@ function Get-SessionActivity {
         $pending = $tool.Count -gt 0
         break
     }
+    if ($state -eq 'empty' -and $compacted) { $state = 'working' }   # 要約より前の会話が読めない。止まっているとは言えない
     $bgCount = 0
     if ($state -eq 'waiting-input') {
         $bg = @(Get-PendingBackgroundTasks $lines)
@@ -822,22 +831,32 @@ function Get-SessionActivity {
     }
     $lastWrite = if ($stamp) { $stamp } else { $item.LastWriteTime }
     if ($subWrite -and $subWrite -gt $lastWrite) { $lastWrite = $subWrite }
-    # ツールの実行中は LongToolMinutes まで待つ（試験などの長い実行を、止まっているとみなさない。権限の確認待ちもここに入る）
-    $limitMin = if ($pending -and $LongToolMinutes -gt $BusyMinutes) { $LongToolMinutes } else { $BusyMinutes }
-    if ($state -eq 'working' -and ((Get-Date) - $lastWrite).TotalMinutes -gt $limitMin) { $state = 'stale' }
-    # stale のとき、結果の無いツールの呼び出しが残っているか（並列のツールの一部だけ結果が返った形も含む）。残っていなければ、
-    # ツールの実行中ではなく、Claude の応答が返らないまま止まっている（API のリクエストで固まったなど）
-    $openTool = $pending -or ($state -eq 'stale' -and (Test-OpenToolUse $lines))
-    return [pscustomobject]@{ State = $state; LastWrite = $lastWrite; Path = $Path; PendingTool = $pending; OpenTool = $openTool; BackgroundTasks = $bgCount; LimitResetAt = $limitReset }
+    $quietMin = ((Get-Date) - $lastWrite).TotalMinutes
+    $openTool = $pending; $notStarted = $false
+    if ($state -eq 'working' -and $quietMin -gt $BusyMinutes) {
+        # 結果の無いツールの呼び出しが残っていなければ、ツールの実行中ではなく、Claude の応答が返らないまま止まっている（API のリクエストで固まったなど）
+        if ($bgCount -eq 0) {
+            $ot = Get-OpenToolState $lines
+            if ($ot -ne 'none') { $openTool = $true; $pending = $true }
+            $notStarted = $ot -eq 'not-started'
+        }
+        # ツールの実行中は LongToolMinutes まで待つ（試験などの長い実行を、止まっているとみなさない）
+        $limitMin = if ($openTool -and -not $notStarted -and $LongToolMinutes -gt $BusyMinutes) { $LongToolMinutes } else { $BusyMinutes }
+        if ($quietMin -gt $limitMin) { $state = 'stale' }
+    }
+    return [pscustomobject]@{ State = $state; LastWrite = $lastWrite; Path = $Path; PendingTool = $pending; OpenTool = $openTool; NotStarted = $notStarted; BackgroundTasks = $bgCount; LimitResetAt = $limitReset }
 }
 
-# セッションの記録（行の配列）に、結果（tool_result）がまだ無いツールの呼び出し（tool_use）が残っているか。サブエージェント側の記録は見ない
-function Test-OpenToolUse {
+# セッションの記録（行の配列）に、結果（tool_result）がまだ無いツールの呼び出し（tool_use）が残っているか。サブエージェント側の記録は見ない。
+# 戻り値: none（残っていない）/ running（始まったものがある。見分けられないときも）/ not-started（どれも call-started が無い。権限の確認待ちなど）
+function Get-OpenToolState {
     param([string[]]$Lines)
-    $open = @{}
+    $open = @{}; $started = @{}
     foreach ($l in $Lines) {
-        if (-not ($l.Contains('"tool_use"') -or $l.Contains('"tool_result"'))) { continue }
+        $isStart = $l.Contains('"call-started"')
+        if (-not ($isStart -or $l.Contains('"tool_use"') -or $l.Contains('"tool_result"'))) { continue }
         try { $r = $l.TrimEnd("`r") | ConvertFrom-Json } catch { continue }
+        if ($isStart -and $r.type -eq 'call-started') { if ($r.PSObject.Properties['toolUseId']) { $started[[string]$r.toolUseId] = $true }; continue }
         if ($r.type -notin @('user', 'assistant')) { continue }
         if ($r.PSObject.Properties['isSidechain'] -and $r.isSidechain) { continue }
         if (-not ($r.PSObject.Properties['message'] -and $r.message -and $r.message.PSObject.Properties['content'])) { continue }
@@ -847,7 +866,9 @@ function Test-OpenToolUse {
             elseif ($b.type -eq 'tool_result' -and $b.PSObject.Properties['tool_use_id']) { $open.Remove([string]$b.tool_use_id) }
         }
     }
-    return $open.Count -gt 0
+    if ($open.Count -eq 0) { return 'none' }
+    if ($started.Count -gt 0 -and @($open.Keys | Where-Object { $started.ContainsKey($_) }).Count -eq 0) { return 'not-started' }
+    return 'running'
 }
 
 # セッションの Claude Code のプロセスが動いているか。Claude Code は動いている間 ~/.claude/sessions/<pid>.json（pid・sessionId）を置く
@@ -1702,13 +1723,16 @@ function Get-CurrentSession {
 # 印のセッションが「生きて手を動かしている」か。戻り値の Live が true なら、ほかのセッションは担当を続けられない。
 #   プロセスが終わっている（pid が無い・開始時刻が違う = 番号の使い回し）→ 手放した
 #   記録の状態（Get-SessionActivity）が limit（上限の解除待ち）・waiting-input（入力待ち）・empty → 手放した
-#   working・stale（長いツールの実行・権限の確認待ち・バックグラウンドのタスクの終わり待ちもありうる）→ 生きている
+#   working（長いツールの実行・バックグラウンドのタスクの終わり待ちを含む）→ 生きている
+#   stale → 最後の記録から、始まったツールの実行中なら LongToolMinutes 分、そうでなければ（権限の確認待ち・応答待ちで固まった）BusyMinutes × 2 分までは
+#     生きているとみなし、過ぎたら手放した（Reason = stale-timeout）。期限が無いと、プロセスが終わるまで誰もそのタスクを進められない
+#     （20261223-loopkit-stale-kick-claim）。前のセッションがあとで動き出しても、印が移っているので claim・heartbeat が終了コード 2 で止まる。
+#     kick.ps1 も同じ関数で見て、まだ生きているとみなすものは、やることに数えない
 #   記録が見つからない（プロセスは生きている）→ 確かめられないので、生きているとみなす（二重に進めるより安全）
 #   KeepSession（タスクに keep_session）: 上限の解除待ち・入力待ちになっても、すぐには手放したとみなさない（Reason = keep-session）。
 #     手を止めたまま KeepIdleMinutes 分を過ぎたら手放した（Reason = keep-idle）。報告だけして応答を終えたセッションを待ち続けて、
 #     誰も進めない時間ができるのを防ぐ（20261212-keep-session-stall）。数え始めは、上限なら解除時刻、ほかは最後の記録。
-#     stale は、ツールの実行中（結果の無い呼び出しが残っている）なら LongToolMinutes 分、そうでなければ（API の応答待ちで固まったなど。
-#     2026-12-12 に実物で 4 時間止まった）BusyMinutes × 2 分で手放したとみなす。KeepIdleMinutes = 0 なら、プロセスが動いている間は手放さない
+#     stale は上と同じ期限（KeepIdleMinutes のほうが長ければ、そちら）。KeepIdleMinutes = 0 なら、プロセスが動いている間は手放さない
 function Test-SessionLive {
     param($Mark, [double]$BusyMinutes = 15, [string]$ProjectsDir = (Get-ClaudeProjectsDir), [switch]$KeepSession,
         [double]$KeepIdleMinutes = 15, [double]$LongToolMinutes = 240, [datetime]$Now = (Get-Date))
@@ -1740,12 +1764,13 @@ function Test-SessionLive {
         if ($procId -gt 0) { return [pscustomobject]@{ Live = $true; Reason = 'no-transcript'; SessionId = $sid } }
         return [pscustomobject]@{ Live = $false; Reason = 'no-transcript'; SessionId = $sid }
     }
+    $a = Get-SessionActivity -Path $log -BusyMinutes $BusyMinutes -LongToolMinutes $LongToolMinutes
+    $staleWait = if ($a.OpenTool -and -not $a.NotStarted) { [math]::Max($LongToolMinutes, $BusyMinutes * 2) } else { $BusyMinutes * 2 }
     if ($KeepSession -and $procId -gt 0) {
-        $a = Get-SessionActivity -Path $log -BusyMinutes $BusyMinutes -LongToolMinutes $LongToolMinutes
         $live = $true
         if ($a.State -ne 'working' -and $a.LastWrite) {
             $from = $a.LastWrite; $wait = $KeepIdleMinutes
-            if ($a.State -eq 'stale') { $wait = [math]::Max($KeepIdleMinutes, $(if ($a.OpenTool) { $LongToolMinutes } else { $BusyMinutes * 2 })) }
+            if ($a.State -eq 'stale') { $wait = [math]::Max($KeepIdleMinutes, $staleWait) }
             elseif ($a.State -eq 'limit') {
                 if ($a.LimitResetAt) { if ($a.LimitResetAt -gt $from) { $from = $a.LimitResetAt } }
                 else { $wait = [math]::Max($KeepIdleMinutes, 300) }   # 解除時刻が記録に無い。5 時間の窓が過ぎるまで待つ
@@ -1754,8 +1779,8 @@ function Test-SessionLive {
         }
         return [pscustomobject]@{ Live = $live; Reason = $(if ($live) { 'keep-session' } else { 'keep-idle' }); SessionId = $sid }
     }
-    $state = (Get-SessionActivity -Path $log -BusyMinutes $BusyMinutes).State
-    return [pscustomobject]@{ Live = ($state -in @('working', 'stale')); Reason = $state; SessionId = $sid }
+    if ($a.State -eq 'stale' -and $a.LastWrite -and ($Now - $a.LastWrite).TotalMinutes -ge $staleWait) { return [pscustomobject]@{ Live = $false; Reason = 'stale-timeout'; SessionId = $sid } }
+    return [pscustomobject]@{ Live = ($a.State -in @('working', 'stale')); Reason = $a.State; SessionId = $sid }
 }
 
 # ---- 判断待ち・完了になったセッションを終わらせる見張り（close-watch.ps1。2026-11-21） ----
