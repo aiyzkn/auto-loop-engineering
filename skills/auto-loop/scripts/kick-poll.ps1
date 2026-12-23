@@ -20,7 +20,7 @@
     3b. 自動処理（Invoke-TaskAutomation。Claude を使わない）: 完了から kick.archiveAfterDays 日経ったタスクを archived に、
        依存（depends）の「完了」の条件を満たしたタスクを done に、自分が担当のマージ待ち（review）で PR / MR がすべてマージ済み・閉じたものを doing にする。
        先頭が変わったときと、前に行ってから 10 分経ったとき（GitHub・GitLab の画面でのマージでは、指令リポジトリの先頭が変わらない）
-    3b2. 開いている PR / MR を gh・glab で集め、変わっていれば state/prs/<agentId>.json に書いて push する（kick.collectPrs。前に自動処理を行ってから 10 分経ったとき。Update-OpenPrs）
+    3b2. 開いている PR / MR を gh・glab で集め、変わっていれば state/prs/<agentId>.json に書いて push する（kick.collectPrs。前に集めてから 10 分経ったとき。時刻は state/open-prs.json。Update-OpenPrs）
     4. 自分宛ての印があれば、kick.ps1 -Trigger now を別のプロセスで呼ぶ。印を消すか残すかは kick.ps1 が決める
        （起こした・起こせない理由が続くものは消す。ほかのセッションが動いている・上限の解除待ちは残して、次の見回りでやり直す）
   遅れは、最大で kick.pollMinutes 分 + セッションの起動の数十秒。
@@ -107,6 +107,12 @@ $autoAt = $null
 if (Test-Path -LiteralPath $stateFile) { try { $autoAt = [datetimeoffset]::Parse([string]([IO.File]::ReadAllText($stateFile, $utf8) | ConvertFrom-Json).autoAt, [Globalization.CultureInfo]::InvariantCulture) } catch { } }
 $autoDue = (-not $autoAt) -or (([datetimeoffset]::Now - $autoAt).TotalMinutes -ge 10)
 
+# 3b2 の収集を前に行った時刻。autoAt とは別に持つ（autoAt は先頭が変わるたびに進むので、push が続く間は 10 分に届かない）
+$prsFile = Join-Path (Get-LoopHome) 'state/open-prs.json'
+$prsAt = $null
+if (Test-Path -LiteralPath $prsFile) { try { $prsAt = [datetimeoffset]::Parse([string]([IO.File]::ReadAllText($prsFile, $utf8) | ConvertFrom-Json).at, [Globalization.CultureInfo]::InvariantCulture) } catch { } }
+$prsDue = $kick.collectPrs -and ((-not $prsAt) -or (([datetimeoffset]::Now - $prsAt).TotalMinutes -ge 10))
+
 # 1b. 利用率を PC の状況に反映する（先頭が変わっていなくても。変わったときだけ書く）
 $ur = Update-PcUsage $cfg -NoWrite:$DryRun
 if ($DryRun) { Write-Output "INFO 利用率: $ur" }
@@ -133,7 +139,7 @@ $syncPause = {
 }
 & $syncPause
 
-if (-not $changed -and -not $autoDue -and -not (Test-Path -LiteralPath $reqFile)) {
+if (-not $changed -and -not $autoDue -and -not $prsDue -and -not (Test-Path -LiteralPath $reqFile)) {
     if ($DryRun) { Write-Output "SKIP 指令リポジトリの先頭は前と同じ（$(if ($head) { $head.Substring(0, 7) } else { '不明' })）で、即時実行の印も無い" }
     exit 0
 }
@@ -162,7 +168,9 @@ if ($changed -or $autoDue) {
 }
 
 # 3b2. 開いている PR / MR を集める（ダッシュボードの「未マージの PR / MR」。20261223-loopkit-unmerged-pr-display）
-if ($autoDue -and $kick.collectPrs -and -not $SkipSystemChecks) {
+if ($prsDue -and $SkipSystemChecks) { if ($DryRun) { Write-Output 'INFO 開いている PR / MR: 集める時刻（-SkipSystemChecks なので読まない）' } }
+elseif ($prsDue) {
+    if (-not $DryRun) { [IO.File]::WriteAllText($prsFile, ([ordered]@{ at = (Get-NowIso) } | ConvertTo-Json), $utf8) }
     $pl = try { Update-OpenPrs $cfg -NoWrite:$DryRun } catch { "failed: $($_.Exception.Message)" }
     if ($DryRun) { Write-Output "INFO 開いている PR / MR: $pl" }
     elseif ($pl -like 'written-local*' -or $pl -like 'failed*') { Write-LoopLog 'kick-poll' "開いている PR / MR の記録: $pl" }
