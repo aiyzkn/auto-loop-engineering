@@ -72,7 +72,7 @@ projects/<案件>/
 
 ### 状態（`status`）と段階（`stage`）
 
-- `status`: `draft` → `ready` → `doing` ⇄ `waiting` / `review` / `blocked` → `done` / `dropped`。「いま誰の番か」で分ける。人の対応が要るのは `waiting`（判断・承認）・`review`（マージ待ち）・`blocked`（外部の要因）だけにし、一覧で先頭に出す。利用者が答えたら `doing` に戻す（回答待ちとして残さない）。PR / MR を出したタスクは `done` にせず `review` にし、マージを確かめてから `done` にする（マージ前に一覧から消えないように。2026-11-21 20261121-kick-now-status）
+- `status`: `draft` → `ready` → `doing` ⇄ `waiting` / `review` / `blocked` → `done` / `dropped`。「いま誰の番か」で分ける。人の対応が要るのは `waiting`（判断・承認）・`review`（マージ待ち）・`blocked`（外部の要因）だけにし、一覧で先頭に出す。利用者が答えたら `doing` に戻す（回答待ちとして残さない）。PR / MR を出したタスクは `done` にせず `review` にし、マージを確かめてから `done` にする（マージ前に一覧から消えないように。2026-11-21 20261121-kick-now-status）。マージの検知は、セッションを起こす `kick.ps1` だけに任せない。ほかのセッションが動いている間は見送り、状態が `review` のまま残るため、見回り `kick-poll.ps1` が状態だけを先に `doing` に戻す（2026-12-23 20261223-loopkit-merge-status-stale）
 - `stage`: `propose` / `implement` / `merge`。「提案だけ」「実装まで」「マージまで」を依頼の時点で明示する型（論点 6-7）。指定が無ければ、いちばん狭い `propose`。範囲の表は `policy.md`
 
 ## 3. 複数の PC・複数のエージェント

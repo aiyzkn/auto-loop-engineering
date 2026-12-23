@@ -562,6 +562,32 @@ try {
     $dAArchived = Join-Path $a "projects/demo/archived/$dAId.md"
     $arch = if (Test-Path $dAArchived) { [IO.File]::ReadAllText($dAArchived, $utf8) } else { '' }
     Check 'アーカイブ: 日数に満たなければしない・満たせば archived にして archived/ に移し、ログを足し push する' (-not ($au0 -match $dAId) -and ($au2 -match $dAId) -and -not (Test-Path $dAArch) -and $arch -match '(?m)^status: archived' -and $arch -match 'アーカイブ（archived）' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($au0 -join ' / ') // $($au2 -join ' / ')"
+    # マージ待ち（review）: PR / MR がすべてマージ済み・閉じたら、見回りが doing に戻す（20261223-loopkit-merge-status-stale）
+    $rm = [ordered]@{}
+    foreach ($x in @('all', 'open', 'unread', 'paused', 'other')) {
+        $f = Join-Path $a "projects/demo/tasks/20990102-rv-$x.md"; $rm[$x] = $f
+        [IO.File]::WriteAllText($f, "---`nid: 20990102-rv-$x`nstatus: review`nstage: implement`npriority: normal`nassignee: any`nclaimed_by: $(if ($x -eq 'other') { 'pc-b-claude' } else { 'pc-a-claude' })`npaused: $(if ($x -eq 'paused') { 'true' })`nupdated: 2099-01-02T00:00:00+09:00`n---`n`n# 試験`n`n## 成果物`n`n- https://gitlab.com/g/r/-/merge_requests/1`n- https://github.com/o/r/pull/$(switch ($x) { 'open' { 2 } 'unread' { 3 } default { 1 } })`n`n## ログ`n`n- 2099-01-02T00:00:00+09:00 [pc-a-claude] checkpoint（review）: マージ待ち`n", $utf8)
+    }
+    Run 'a' 'sync.ps1' @('-Message', 'review') | Out-Null
+    $env:AUTO_LOOP_PR_STATES = Join-Path $root 'pr-states-auto.json'
+    [IO.File]::WriteAllText($env:AUTO_LOOP_PR_STATES, (@{ 'https://gitlab.com/g/r/-/merge_requests/1' = 'merged'; 'https://github.com/o/r/pull/1' = 'CLOSED'; 'https://github.com/o/r/pull/2' = 'OPEN' } | ConvertTo-Json), $utf8)
+    $rn = @(Invoke-TaskAutomation $cfgD -NoWrite)
+    $rn0 = [IO.File]::ReadAllText($rm['all'], $utf8)
+    $ra = @(Invoke-TaskAutomation $cfgD)
+    $rt = [IO.File]::ReadAllText($rm['all'], $utf8)
+    Check 'マージ済みの review: 見回りが doing に戻し（担当は保つ）、ログを足して push する。-NoWrite では書かない' (@($rn -match 'rv-all').Count -eq 1 -and $rn0 -match '(?m)^status: review' -and $ra.Count -eq 1 -and $rt -match '(?m)^status: doing' -and $rt -match '(?m)^claimed_by: pc-a-claude' -and $rt -match '\[pc-a-claude\] マージ済みを確認（見回り。2 件' -and (Gx $a @('log', '-1', '--format=%s')).Text -match 'auto: merged 20990102-rv-all' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($rn -join ' / ') // $($ra -join ' / ')`n$rt"
+    Check '開いている・読めない PR があるもの、一時停止、ほかの担当の review は変えない' (@('open', 'unread', 'paused', 'other' | Where-Object { [IO.File]::ReadAllText($rm[$_], $utf8) -notmatch '(?m)^status: review' }).Count -eq 0)
+    Check '戻したあとは、続けて見ても書かない' (@(Invoke-TaskAutomation $cfgD).Count -eq 0)
+    $env:AUTO_LOOP_PR_STATES = $null
+    # GitLab の MR は glab api で読む（glab mr view は git リポジトリの外で失敗する）。偽の glab で、渡す引数と状態の読み替えを見る
+    $glArgs = & (Get-Module AutoLoop) {
+        function glab { $script:seen = $args -join ' '; $global:LASTEXITCODE = 0; '{"state":"merged"}' }
+        $st = Get-PrState 'https://gitlab.example.com/g/sub/r/-/merge_requests/12'
+        "$st|$script:seen"
+    }
+    Check 'GitLab の MR の状態を、場所によらない glab api で読む' ($glArgs -eq 'MERGED|api --hostname gitlab.example.com projects/g%2Fsub%2Fr/merge_requests/12') $glArgs
+    Remove-Item @($rm.Values) -Force
+    Run 'a' 'sync.ps1' @('-Message', 'review-clean') | Out-Null
     $ds2 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
     $ds3 = (Run 'a' 'status.ps1' @('-Json', '-NoPull', '-All')).Text | ConvertFrom-Json
     $ca = Run 'a' 'claim.ps1' @('claim', $dAId)

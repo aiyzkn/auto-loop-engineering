@@ -447,6 +447,8 @@ function Find-DependencyCycles {
 # 見回り（kick-poll.ps1）の自動処理。Claude を使わない
 #   1. archive/ の done で、updated から ArchiveAfterDays 日経ったものを archived にして archived/ に移す
 #      （ダッシュボードは完了をファイルの数で数えるので、フォルダで分ける。古いダッシュボードでも母数から外れる）
+#   0. 自分が担当の review で、成果物の PR / MR がすべてマージ済み・閉じたものを doing に戻す（Test-ReviewSettled。GitHub・GitLab の画面でマージしたとき）。
+#      kick.ps1 はほかのセッションが動いている間は見送るので、それを待たずに状態だけを先に直す（ダッシュボードが「マージ待ち」のままにならないように）
 #   2. 依存の「完了」の規則を満たしたタスク（tasks/ の、doing でないもの）を done にして archive/ に移す（doing は次の見回りで見直す）
 # まとめて 1 コミットにし、作業ツリーにほかの変更が無ければ push する。戻り値: 行った（-NoWrite なら行うはずの）処理の説明の配列
 function Invoke-TaskAutomation {
@@ -455,13 +457,17 @@ function Invoke-TaskAutomation {
     $me = [string]$Config.agentId
     $all = @(Get-LoopTasks $Config -IncludeArchive)
     $plan = [System.Collections.Generic.List[object]]::new()
+    foreach ($t in @($all | Where-Object { -not $_.archived -and $_.status -eq 'review' -and $_.claimedBy -eq $me -and -not $_.paused })) {
+        $rs = Test-ReviewSettled $t.path
+        if ($rs.Settled) { $plan.Add([pscustomobject]@{ Kind = 'merged'; Task = $t; Note = "マージ済みを確認（見回り。$(@($rs.Urls).Count) 件: $(@($rs.Urls) -join '、')）。status: review → doing" }) }
+    }
     if ($ArchiveAfterDays -gt 0) {
         foreach ($t in @($all | Where-Object { $_.archived -and $_.status -eq 'done' -and (Split-Path -Leaf (Split-Path -Parent $_.path)) -eq 'archive' })) {
             $u = $null; try { $u = [datetimeoffset]::Parse([string]$t.updated, [Globalization.CultureInfo]::InvariantCulture) } catch { }
             if ($u -and ($Now - $u).TotalDays -ge $ArchiveAfterDays) { $plan.Add([pscustomobject]@{ Kind = 'archive'; Task = $t; Note = "完了から $([math]::Floor(($Now - $u).TotalDays)) 日経ったのでアーカイブ（archived）" }) }
         }
     }
-    foreach ($t in @($all | Where-Object { -not $_.archived -and $_.depends -and $_.status -notin @('doing', 'done', 'dropped', 'archived') })) {
+    foreach ($t in @($all | Where-Object { -not $_.archived -and $_.depends -and $_.status -notin @('doing', 'done', 'dropped', 'archived') -and $_.id -notin @($plan | ForEach-Object { $_.Task.id }) })) {
         $ds = Get-DependencyState $t $all
         if ($ds.DoneReady) {
             $rulesText = ConvertTo-DependsText @((ConvertFrom-DependsText $t.depends).Rules | Where-Object { $_.Do -eq 'done' })
@@ -478,6 +484,7 @@ function Invoke-TaskAutomation {
         foreach ($p in $plan) {
             $text = Read-LoopText $p.Task.path
             if ($p.Kind -eq 'archive') { $text = Set-FrontMatterValue $text 'status' 'archived' }
+            elseif ($p.Kind -eq 'merged') { $text = Set-FrontMatterValue $text 'status' 'doing' }
             else {
                 $text = Set-FrontMatterValue $text 'status' 'done'
                 $text = Set-FrontMatterValue $text 'claimed_by' ''
@@ -1535,9 +1542,11 @@ function Get-PrState {
             if ($LASTEXITCODE -ne 0) { return '' }
             return $s.ToUpperInvariant()
         }
-        if ($Url -match '/-/merge_requests/\d+$') {
+        # glab mr view は、URL を渡しても git リポジトリの外では失敗する（タスクスケジューラの作業フォルダなど）。場所によらない glab api で読む
+        if ($Url -match '^https://([^/]+)/(.+?)/-/merge_requests/(\d+)$') {
+            $glHost = $Matches[1]; $api = "projects/$([uri]::EscapeDataString($Matches[2]))/merge_requests/$($Matches[3])"
             if (-not (Get-Command glab -ErrorAction SilentlyContinue)) { return '' }
-            $j = (& glab mr view $Url -F json 2>$null | Out-String)
+            $j = (& glab api --hostname $glHost $api 2>$null | Out-String)
             if ($LASTEXITCODE -ne 0 -or -not $j.Trim()) { return '' }
             $st = [string]($j | ConvertFrom-Json).state
             switch ($st) { 'merged' { return 'MERGED' } 'closed' { return 'CLOSED' } 'opened' { return 'OPEN' } default { return '' } }

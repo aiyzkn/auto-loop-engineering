@@ -18,7 +18,8 @@
     2. git ls-remote で指令リポジトリの先頭のコミットを見る（軽い）。前に見たものと同じで、手元に印も無ければ、何もせずに終わる（ログも書かない）
     3. 変わっていれば取り込む（作業ツリーに書きかけがあっても autostash で保つ。Update-ControlRepo）
     3b. 自動処理（Invoke-TaskAutomation。Claude を使わない）: 完了から kick.archiveAfterDays 日経ったタスクを archived に、
-       依存（depends）の「完了」の条件を満たしたタスクを done にする。先頭が変わったときと、前に行ってから 60 分経ったとき
+       依存（depends）の「完了」の条件を満たしたタスクを done に、自分が担当のマージ待ち（review）で PR / MR がすべてマージ済み・閉じたものを doing にする。
+       先頭が変わったときと、前に行ってから 10 分経ったとき（GitHub・GitLab の画面でのマージでは、指令リポジトリの先頭が変わらない）
     4. 自分宛ての印があれば、kick.ps1 -Trigger now を別のプロセスで呼ぶ。印を消すか残すかは kick.ps1 が決める
        （起こした・起こせない理由が続くものは消す。ほかのセッションが動いている・上限の解除待ちは残して、次の見回りでやり直す）
   遅れは、最大で kick.pollMinutes 分 + セッションの起動の数十秒。
@@ -100,10 +101,10 @@ if ($remote) {
     elseif ($ls.Code -ne 0) { Write-LoopLog 'kick-poll' "指令リポジトリの先頭を見られなかった: $($ls.Text.Trim())" }
 }
 $changed = [bool]($head -and $head -ne $last)
-# 3b の自動処理を前に行った時刻（アーカイブは日数で決まるので、先頭が変わらなくても 60 分ごとに見る）
+# 3b の自動処理を前に行った時刻（アーカイブは日数、マージは GitHub・GitLab の側で決まるので、先頭が変わらなくても 10 分ごとに見る）
 $autoAt = $null
 if (Test-Path -LiteralPath $stateFile) { try { $autoAt = [datetimeoffset]::Parse([string]([IO.File]::ReadAllText($stateFile, $utf8) | ConvertFrom-Json).autoAt, [Globalization.CultureInfo]::InvariantCulture) } catch { } }
-$autoDue = (-not $autoAt) -or (([datetimeoffset]::Now - $autoAt).TotalMinutes -ge 60)
+$autoDue = (-not $autoAt) -or (([datetimeoffset]::Now - $autoAt).TotalMinutes -ge 10)
 
 # 1b. 利用率を PC の状況に反映する（先頭が変わっていなくても。変わったときだけ書く）
 $ur = Update-PcUsage $cfg -NoWrite:$DryRun
@@ -146,7 +147,7 @@ if ($changed) {
     }
 }
 
-# 3b. 自動処理（アーカイブ・依存の完了。20261205-loop-control-archive-dependence）
+# 3b. 自動処理（マージ済みの review を doing に・アーカイブ・依存の完了。20261205-loop-control-archive-dependence）
 if ($changed -or $autoDue) {
     $auto = try { @(Invoke-TaskAutomation $cfg -ArchiveAfterDays ([double]$kick.archiveAfterDays) -NoWrite:$DryRun) } catch { @("failed: $($_.Exception.Message)") }
     if ($DryRun) { foreach ($a in $auto) { Write-Output "INFO 自動処理: $a" } }
