@@ -83,10 +83,10 @@ function Assert-SessionOwner {
     if (-not $mark -or -not $mark.PSObject.Properties['sessionId'] -or -not $mark.sessionId -or [string]$mark.sessionId -eq $session.SessionId) { return }
     $keepTask = Test-FrontMatterFlag ([string](Get-FrontMatter (Read-LoopText $file.FullName))['keep_session'])
     $kickCfg = Get-KickConfig $cfg
-    $live = Test-SessionLive $mark -KeepSession:$keepTask -KeepIdleMinutes ([double]$kickCfg.keepIdleMinutes) -LongToolMinutes ([double]$kickCfg.longToolMinutes)
+    $live = Test-SessionLive $mark -KeepSession:$keepTask -BusyMinutes $(if ([double]$kickCfg.busyMinutes -gt 0) { [double]$kickCfg.busyMinutes } else { 15 }) -KeepIdleMinutes ([double]$kickCfg.keepIdleMinutes) -LongToolMinutes ([double]$kickCfg.longToolMinutes)
     $sid8 = ([string]$mark.sessionId).Substring(0, [math]::Min(8, ([string]$mark.sessionId).Length))
     if ($live.Live) {
-        $until = if ($keepTask) { "keep_session のタスクなので、そのセッションのプロセスが終わる$(if ([double]$kickCfg.keepIdleMinutes -gt 0) { "・手を止めて $($kickCfg.keepIdleMinutes) 分たつ" })まで待つ" } else { 'そのセッションが終わる・入力待ちになるまで待つ' }
+        $until = if ($keepTask) { "keep_session のタスクなので、そのセッションのプロセスが終わる$(if ([double]$kickCfg.keepIdleMinutes -gt 0) { "・手を止めて $($kickCfg.keepIdleMinutes) 分たつ" })まで待つ" } else { 'そのセッションが終わる・入力待ちになる・手が止まったまま一定の時間がたつまで待つ' }
         Stop-With 2 "NG $Task は同じ PC の別のセッション（$sid8、pid $($mark.pid)、状態 $($live.Reason)）が担当中。このセッションでは進めない（$until）"
     }
     Write-LoopLog 'claim' "$Action ${Task}: 印のセッション $sid8 は手放している（$($live.Reason)）。いまのセッションに書き換える"

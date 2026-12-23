@@ -40,6 +40,9 @@ function Gx([string]$Dir, [string[]]$GitArgs) {
     $out = @(& git -C $Dir @GitArgs 2>&1 | ForEach-Object { "$_" })
     return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($out -join "`n") }
 }
+# どこから流しても同じ条件にする: 印には架空のセッション（プロセスも記録も無い = 手放している）を書く。流した Claude Code のセッションが
+# 印に書かれると、自動起動の判断が「別のセッションが担当中」になる
+$env:CLAUDE_CODE_SESSION_ID = 'smoke-self'; $env:CLAUDE_PID = $null
 $utf8 = [Text.UTF8Encoding]::new($false)
 try { [Console]::OutputEncoding = $utf8 } catch { }
 
@@ -681,6 +684,27 @@ try {
     (Get-Item $sFile).LastWriteTime = (Get-Date).AddMinutes(-40)
     $aUser = Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240
     Check 'ツールの実行中でなければ、longToolMinutes は効かない（stale）' ($aUser.State -eq 'stale' -and -not $aUser.PendingTool) ($aUser | Out-String)
+    # 並列の一部だけ結果が返った形・まだ始まっていない呼び出し・圧縮の要約（20261223-loopkit-stale-kick-claim）
+    $setS = { param($Text, $Min) [IO.File]::WriteAllText($sFile, $Text, $utf8); (Get-Item $sFile).LastWriteTime = (Get-Date).AddMinutes(-$Min) }
+    $use2 = '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tA","name":"Bash","input":{}},{"type":"tool_use","id":"tB","name":"Bash","input":{}}]}}'
+    $resA = '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tA","content":"ok"}]}}'
+    $started = { param($Id) '{"type":"call-started","toolUseId":"' + $Id + '","name":"Bash","input":{}}' }
+    & $setS "$recUser`n$use2`n$resA`n" 40
+    $sp1 = Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240
+    & $setS "$recUser`n$use2`n$(& $started 'tA')`n$(& $started 'tB')`n$resA`n" 40
+    $sp2 = Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240
+    Check '並列のツールの一部だけ結果が返り、残りが実行中なら、longToolMinutes までは動いているとみなす' ($sp1.State -eq 'working' -and $sp1.PendingTool -and $sp2.State -eq 'working') "$($sp1.State) / $($sp2.State)"
+    & $setS "$recUser`n$use2`n$(& $started 'tA')`n$resA`n" 40
+    $sp3 = Get-SessionActivity -Path $sFile -BusyMinutes 15 -LongToolMinutes 240
+    Check '結果の無い呼び出しがまだ始まっていなければ（権限の確認待ち）、longToolMinutes を待たずに stale' ($sp3.State -eq 'stale' -and $sp3.OpenTool -and $sp3.NotStarted -and $sp3.PendingTool) ($sp3 | Out-String)
+    $sum = '{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued from a previous conversation"}}'
+    & $setS "$recUser`n$recDone`n$sum`n" 1
+    $sc1 = (Get-SessionActivity -Path $sFile).State
+    & $setS "$recUser`n$recTool`n$sum`n" 1
+    $sc2 = (Get-SessionActivity -Path $sFile).State
+    & $setS "$sum`n" 1
+    $sc3 = (Get-SessionActivity -Path $sFile).State
+    Check '自動圧縮の要約は利用者の入力とみなさない（入力待ちの間の圧縮は入力待ち、作業中の圧縮は作業中）' ($sc1 -eq 'waiting-input' -and $sc2 -eq 'working' -and $sc3 -eq 'working') "$sc1 / $sc2 / $sc3"
     # バックグラウンドのタスクの終わりを待って、ターンを終えたセッション（20261205-loopkit-busy-bg-task。2026-12-05 の a32fce54 の形）
     $bgTs = (Get-Date).AddMinutes(-3).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
     $bgLaunch = { param($id) '{"parentUuid":"p","isSidechain":false,"type":"user","timestamp":"' + $bgTs + '","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"Command running in background with ID: ' + $id + '."}]},"toolUseResult":{"stdout":"","stderr":"","interrupted":false,"backgroundTaskId":"' + $id + '"}}' }
@@ -1283,10 +1307,29 @@ try {
             & $setI "$recUser`n$recUse2`n$(& $recRes 'tA')`n" 40; $ls3 = Test-SessionLive $mkK -KeepSession
             & $setI "$recUser`n$recUse2`n$(& $recRes 'tA')`n" 300; $ls4 = Test-SessionLive $mkK -KeepSession
             Check 'keep_session: 応答待ちで固まったら 30 分で手放した（並列のツールが 1 つでも実行中なら longToolMinutes まで保つ）' ($ls1.Live -and -not $ls2.Live -and $ls2.Reason -eq 'keep-idle' -and $ls3.Live -and -not $ls4.Live) "$($ls1.Reason) / $($ls2.Reason) / $($ls3.Reason) / $($ls4.Reason)"
+            # keep_session でないタスクも、stale には期限がある（20261223-loopkit-stale-kick-claim）
+            & $setI $allRes 20; $ln1 = Test-SessionLive $mkK
+            & $setI $allRes 40; $ln2 = Test-SessionLive $mkK
+            & $setI "$recUser`n$recUse2`n$(& $recRes 'tA')`n" 40; $ln3 = Test-SessionLive $mkK
+            & $setI "$recUser`n$recUse2`n$(& $recRes 'tA')`n" 300; $ln4 = Test-SessionLive $mkK
+            $recSt = '{"type":"call-started","toolUseId":"tA","name":"Bash","input":{}}'
+            & $setI "$recUser`n$recUse2`n$recSt`n$(& $recRes 'tA')`n" 20; $ln5 = Test-SessionLive $mkK
+            & $setI "$recUser`n$recUse2`n$recSt`n$(& $recRes 'tA')`n" 40; $ln6 = Test-SessionLive $mkK
+            Check 'ふつうのタスクでも、固まった・権限の確認待ちのセッションは 30 分、ツールの実行中は longToolMinutes で手放したとみなす' ($ln1.Live -and $ln1.Reason -eq 'stale' -and -not $ln2.Live -and $ln2.Reason -eq 'stale-timeout' -and $ln3.Live -and -not $ln4.Live -and $ln5.Live -and -not $ln6.Live) "$($ln1.Reason) / $($ln2.Reason) / $($ln3.Reason) / $($ln4.Reason) / $($ln5.Reason) / $($ln6.Reason)"
             # 一連: 保つセッションが手を止めたら、自動起動が引き継ぎ（chrome のタスクなら --chrome）、claim で印が移り、前のセッションは閉じてよい
             $markOrig = [IO.File]::ReadAllText($mkW, $utf8)
             $mkSelf = $markOrig | ConvertFrom-Json
             foreach ($kv in @(@('sessionId', 'cw-i'), @('pid', $PID), @('processStart', ''))) { $mkSelf | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force }
+            [IO.File]::WriteAllText($mkW, ($mkSelf | ConvertTo-Json), $utf8)
+            # 自動起動と claim の判定がそろう: 手が止まって間もない間は、自動起動が数えず、claim も止まる。期限を過ぎれば、どちらも通る
+            [IO.File]::WriteAllText($fKeep, ($keepOrig -replace '(?m)^status:.*$', 'status: doing'), $utf8)
+            Gx $a @('commit', '--allow-empty', '-am', 'stale の試験') | Out-Null; Gx $a @('push') | Out-Null
+            $env:CLAUDE_CODE_SESSION_ID = 'cw-new'; $env:CLAUDE_PID = "$PID"
+            & $setI $allRes 20
+            $hn1 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks'); $hn2 = Run 'a' 'claim.ps1' @('claim', $idW)
+            & $setI $allRes 40
+            $hn3 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks'); $hn4 = Run 'a' 'claim.ps1' @('claim', $idW)
+            Check 'keep_session でないタスクも、自動起動と claim の判定がそろう（stale の間は数えず・止まり、期限を過ぎれば引き継ぐ）' ($hn1.Text -match " 別のセッションが担当=$([regex]::Escape($idW))" -and $hn2.Code -eq 2 -and $hn3.Text -notmatch '別のセッションが担当=' -and $hn4.Code -eq 0 -and (Get-Content $mkW -Raw | ConvertFrom-Json).sessionId -eq 'cw-new') "$($hn1.Text)`n$($hn2.Text)`n$($hn3.Text)`n$($hn4.Text)"
             [IO.File]::WriteAllText($mkW, ($mkSelf | ConvertTo-Json), $utf8)
             $keepText = $keepOrig -replace '(?m)^keep_session:.*$', 'keep_session: true' -replace '(?m)^chrome:.*$', 'chrome: true' -replace '(?m)^status:.*$', 'status: doing'
             [IO.File]::WriteAllText($fKeep, $keepText, $utf8)

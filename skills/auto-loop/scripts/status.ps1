@@ -80,7 +80,7 @@ $kickCfg = Get-KickConfig $cfg
 foreach ($m in $active) {
     $sid = if ($m.PSObject.Properties['sessionId']) { [string]$m.sessionId } else { '' }
     $isThis = [bool]($session -and $sid -and $sid -eq $session.SessionId)
-    $live = if ($sid -and -not $isThis) { Test-SessionLive $m } else { $null }
+    $live = if ($sid -and -not $isThis) { Test-SessionLive $m -LongToolMinutes ([double]$kickCfg.longToolMinutes) } else { $null }
     $m | Add-Member -NotePropertyName thisSession -NotePropertyValue $isThis -Force
     $m | Add-Member -NotePropertyName otherSessionLive -NotePropertyValue ([bool]($live -and $live.Live)) -Force
     $keepRow = @($allForDeps | Where-Object { $_.project -eq [string]$m.project -and $_.id -eq [string]$m.task -and $_.keepSession })
