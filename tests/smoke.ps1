@@ -589,6 +589,44 @@ try {
         "$st|$script:seen"
     }
     Check 'GitLab の MR の状態を、場所によらない glab api で読む' ($glArgs -eq 'MERGED|api --hostname gitlab.example.com projects/g%2Fsub%2Fr/merge_requests/12') $glArgs
+    # 開いている PR / MR の収集（state/prs/<ID>.json）。偽の gh・glab で、表のリポジトリ・自分の PR・読めないもの・失敗したときを見る
+    $prProj = Join-Path $a 'projects/pr-demo/project.md'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $prProj) | Out-Null
+    [IO.File]::WriteAllText($prProj, "---`nproject: pr-demo`n---`n`n## リポジトリ`n`n| キー | ホスト | リポジトリ |`n|---|---|---|`n| ``a`` | ``github.com`` | ``zz/one`` |`n| ``b`` | ``github.com`` | ``zz/hidden`` |`n| ``c`` | ``gitlab.com`` | ``g/sub/r`` |`n", $utf8)
+    Run 'a' 'sync.ps1' @('-Message', 'pr-demo') | Out-Null
+    $prRun = {
+        param($Cfg, [string]$Mode)
+        $script:prMode = $Mode; $script:prSeen = @()
+        function gh {
+            $body = ($input | Out-String); $script:prSeen += $body
+            if ($script:prMode -eq 'down') { $global:LASTEXITCODE = 1; return }
+            $global:LASTEXITCODE = 1   # 読めないリポジトリが混じると 1
+            $key = @{}; foreach ($m in [regex]::Matches(($body | ConvertFrom-Json).query, '(r\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\)')) { $key["$($m.Groups[2].Value)/$($m.Groups[3].Value)"] = $m.Groups[1].Value }
+            $n = @{ url = 'https://github.com/zz/one/pull/1'; title = '題名「日本語」'; isDraft = $false; updatedAt = '2026-12-23T01:02:03Z'; baseRefName = 'main'; headRefName = 'x'; author = @{ login = 'me' } }
+            $d = @{ mine = @{ nodes = @($n, @{ url = 'https://github.com/other/new/pull/9'; title = 't'; isDraft = $true; updatedAt = '2026-12-23T01:02:03Z'; baseRefName = 'main'; headRefName = 'y'; author = $null }) } }
+            $d[$key['zz/one']] = @{ pullRequests = @{ nodes = @($n) } }; $d[$key['zz/hidden']] = $null
+            @{ data = $d } | ConvertTo-Json -Depth 8
+        }
+        function glab {
+            $script:prSeen += ($args -join ' ')
+            if ($script:prMode -ne 'ok') { $global:LASTEXITCODE = 1; return }
+            $global:LASTEXITCODE = 0; '[{"web_url":"https://gitlab.com/g/sub/r/-/merge_requests/3","title":"mr","draft":false,"updated_at":"2026-12-22T01:02:03.000Z","target_branch":"main","source_branch":"z","author":{"username":"u"}}]'
+        }
+        $r = Update-OpenPrs $Cfg
+        [pscustomobject]@{ Result = $r; Seen = ($script:prSeen -join "`n") }
+    }
+    $prFile = Join-Path $a "state/prs/$($cfgD.agentId).json"
+    $p1 = & (Get-Module AutoLoop) $prRun $cfgD 'ok'
+    $pj = if (Test-Path $prFile) { [IO.File]::ReadAllText($prFile, $utf8) } else { '' }
+    $po = $pj | ConvertFrom-Json
+    Check '開いている PR / MR: 表のリポジトリ・表に無い自分の PR・GitLab の MR を重ねずに集めて push する' ($p1.Result -eq 'written-pushed' -and (@($po.items.url) -join ' ') -eq 'https://github.com/other/new/pull/9 https://github.com/zz/one/pull/1 https://gitlab.com/g/sub/r/-/merge_requests/3' -and $pj -match '題名「日本語」' -and $pj -match '"updatedAt": "2026-12-23T' -and (Gx $a @('log', '-1', '--format=%s')).Text.Trim() -eq "[$($cfgD.agentId)] pc-prs") "$($p1.Result)`n$pj"
+    Check '読めないリポジトリは read に入れず、GitLab はパスをエスケープして開いているものだけを読む' (@($po.read) -contains 'github.com/zz/one' -and @($po.read) -contains 'gitlab.com/g/sub/r' -and @($po.read) -notcontains 'github.com/zz/hidden' -and $p1.Seen -match 'projects/g%2Fsub%2Fr/merge_requests\?state=opened') "$(@($po.read) -join ' ')`n$($p1.Seen)"
+    Check '中身が同じなら書き直さない' ((& (Get-Module AutoLoop) $prRun $cfgD 'ok').Result -eq 'unchanged')
+    $p2 = & (Get-Module AutoLoop) $prRun $cfgD 'gitlab-down'
+    Check 'GitLab だけ失敗しても、前の MR の記録を残す' ($p2.Result -eq 'unchanged') $p2.Result
+    $p3 = & (Get-Module AutoLoop) $prRun $cfgD 'down'
+    Check 'どちらも失敗したら書かない' ($p3.Result -like 'failed*' -and [IO.File]::ReadAllText($prFile, $utf8) -ceq $pj) $p3.Result
+    Remove-Item (Split-Path -Parent $prProj) -Recurse -Force; Remove-Item $prFile -Force
     Remove-Item @($rm.Values) -Force
     Run 'a' 'sync.ps1' @('-Message', 'review-clean') | Out-Null
     $ds2 = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
