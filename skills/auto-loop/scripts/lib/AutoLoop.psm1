@@ -565,6 +565,7 @@ function Get-KickConfig {
         archiveAfterDays     = 7        # 見回りが、完了（archive/ の done）から この日数 経ったタスクを archived にして archived/ に移す（完了の割合の母数から外す。0 なら行わない）
         pollMinutes          = 3        # この分ごとに、ダッシュボードの即時実行の印（state/kick/<ID>.json）を見に行く（kick-poll.ps1。タスク AutoLoopKickPoll。0 なら見ない）
         holdAwake            = $true    # 見回りのとき、作業中のセッション（busyMinutes の内に作業の記録がある）があれば、次の見回りまで PC のスリープを止める（hold-awake.ps1）
+        collectPrs           = $true    # 見回りのとき（10 分ごと）、開いている PR / MR を gh・glab で集め、指令リポジトリの state/prs/<ID>.json に書く（ダッシュボードの「未マージの PR / MR」）
         recordSleep          = $true    # 見回りのとき、直近のスリープ（入った時刻・理由・復帰）を Windows のイベント ログから読み、PC の状況の lastSleep とログに書く
         weeklyAtReset        = $true    # 週の上限の解除時刻（の 6 分後）に、毎週 PC を起こして kick.ps1 を起動する（タスク AutoLoopKickWeekly）
         weeklyResetAt        = ''       # 週の解除の曜日・時刻を手で決める（例 'Thu 08:00'）。空なら、セッションの記録の週の上限の resetsAt から取る
@@ -2758,6 +2759,107 @@ function Sync-PauseWeeklyTask {
         return 'enabled'
     }
     catch { return "failed: $($_.Exception.Message)" }
+}
+
+# 開いている PR / MR を集める（20261223-loopkit-unmerged-pr-display）。ダッシュボードのトークンで読めないもの（GitLab の MR・対象外の非公開リポジトリ）を補うため。
+# 対象は、案件の「リポジトリ」の表にある github.com・gitlab.com のリポジトリと、gh のアカウントが作った PR。GitHub は GraphQL で 50 リポジトリごとに 1 回、GitLab はリポジトリごとに 1 回。
+# 戻り値: Read = 読めたリポジトリ（<ホスト>/<パス>）、Failed = 通信・認証の失敗で読めなかったもの（権限が無い・存在しないものは含めない）、Items = PR / MR
+function Get-OpenPrList {
+    param($Config)
+    $ErrorActionPreference = 'Continue'
+    $repos = @(Get-ChildItem -Path (Join-Path ([string]$Config.controlRepoPath) 'projects/*/project.md') -ErrorAction SilentlyContinue | ForEach-Object { Get-ProjectRepos $_.FullName })
+    $gh = @($repos | Where-Object { $_.host -eq 'github.com' -and $_.repo -match '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$' } | ForEach-Object { $_.repo } | Sort-Object -Unique)
+    $gl = @($repos | Where-Object { $_.host -eq 'gitlab.com' -and $_.repo -match '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$' } | ForEach-Object { $_.repo } | Sort-Object -Unique)
+    $read = [System.Collections.Generic.List[string]]::new()
+    $failed = [System.Collections.Generic.List[string]]::new()
+    $items = [ordered]@{}
+    $fields = 'url title isDraft updatedAt baseRefName headRefName author { login }'
+    $addGh = {
+        param($n)
+        if ($null -eq $n -or -not $n['url']) { return }
+        $items[[string]$n['url']] = [ordered]@{ url = [string]$n['url']; title = [string]$n['title']; author = $(if ($n['author']) { [string]$n['author']['login'] } else { '' })
+            base = [string]$n['baseRefName']; head = [string]$n['headRefName']; draft = [bool]$n['isDraft']; updatedAt = [string](ConvertTo-IsoText $n['updatedAt']) }
+    }
+    for ($i = 0; $i -eq 0 -or $i -lt $gh.Count; $i += 50) {
+        $part = @($gh | Select-Object -Skip $i -First 50)
+        $q = if ($i -eq 0) { "mine: search(query: `"is:pr is:open archived:false author:@me`", type: ISSUE, first: 100) { nodes { ... on PullRequest { $fields } } } " } else { '' }
+        for ($k = 0; $k -lt $part.Count; $k++) {
+            $o, $r = $part[$k] -split '/', 2
+            $q += "r${k}: repository(owner: `"$o`", name: `"$r`") { pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { $fields } } } "
+        }
+        # 読めないリポジトリが混じると、gh は終了コード 1 でも読めた分の data を返す
+        $data = $null
+        try { $data = ((@{ query = "query { $q}" } | ConvertTo-Json -Compress) | & gh api graphql --input - 2>$null | Out-String | ConvertFrom-Json -AsHashtable)['data'] } catch { }
+        if ($null -eq $data) { foreach ($x in $part) { $failed.Add("github.com/$x") }; continue }
+        if ($data['mine']) { foreach ($n in @($data['mine']['nodes'])) { & $addGh $n } }
+        for ($k = 0; $k -lt $part.Count; $k++) {
+            $r = $data["r$k"]
+            if ($null -eq $r) { continue }
+            $read.Add("github.com/$($part[$k])")
+            foreach ($n in @($r['pullRequests']['nodes'])) { & $addGh $n }
+        }
+    }
+    foreach ($x in $gl) {
+        $list = $null
+        try {
+            $j = (& glab api --hostname gitlab.com "projects/$([uri]::EscapeDataString($x))/merge_requests?state=opened&per_page=100" 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $j.StartsWith('[')) { $list = @($j | ConvertFrom-Json -AsHashtable) }
+        } catch { }
+        if ($null -eq $list) { $failed.Add("gitlab.com/$x"); continue }
+        $read.Add("gitlab.com/$x")
+        foreach ($n in $list) {
+            if ($null -eq $n -or -not $n['web_url']) { continue }
+            $items[[string]$n['web_url']] = [ordered]@{ url = [string]$n['web_url']; title = [string]$n['title']; author = $(if ($n['author']) { [string]$n['author']['username'] } else { '' })
+                base = [string]$n['target_branch']; head = [string]$n['source_branch']; draft = [bool]$n['draft']; updatedAt = [string](ConvertTo-IsoText $n['updated_at']) }
+        }
+    }
+    return [pscustomobject]@{ Read = @($read | Sort-Object); Failed = @($failed); Items = @($items.Values | Sort-Object { $_.url }) }
+}
+
+# 集めた一覧を state/prs/<agentId>.json に書く。中身が変わったときだけ（updatedAt は書いた時刻）。コミットと push は PC の状況（Update-PcRunning）と同じ。
+# 通信・認証の失敗で読めなかったリポジトリは、前の記録を残す（一時的な失敗で一覧から消さない）
+# 戻り値: 'written-pushed' / 'written-local…' / 'unchanged' / 'changed（書かない）' / 'failed: …'
+function Update-OpenPrs {
+    param($Config, $List = (Get-OpenPrList $Config), [switch]$NoWrite)
+    $repo = [string]$Config.controlRepoPath
+    if (-not $repo -or -not (Test-Path -LiteralPath $repo)) { return 'failed: 指令リポジトリが無い' }
+    $id = [string]$Config.agentId
+    $rel = "state/prs/$id.json"
+    $file = Join-Path $repo $rel
+    $read = @($List.Read); $items = @($List.Items | ForEach-Object { [pscustomobject]$_ })
+    if (-not $read.Count -and @($List.Failed).Count) { return 'failed: gh・glab で 1 つも読めない（認証・通信）' }
+    $old = $null
+    if (Test-Path -LiteralPath $file) { try { $old = Read-JsonKeepText (Read-LoopText $file) } catch { } }
+    $sig = { param($r, $i) ConvertTo-Json -InputObject @(@($r), @($i | ForEach-Object { "$($_.url)|$($_.title)|$($_.author)|$($_.base)|$($_.head)|$($_.draft)|$($_.updatedAt)" })) -Depth 3 -Compress }
+    $oldSig = ''
+    if ($old -is [Newtonsoft.Json.Linq.JObject]) {
+        $str = { param($o, $k) if ($null -ne $o[$k]) { [string]$o[$k].Value } else { '' } }
+        $oldRead = @($old['read'] | ForEach-Object { [string]$_ })
+        $oldItems = @($old['items'] | ForEach-Object { [pscustomobject][ordered]@{ url = & $str $_ 'url'; title = & $str $_ 'title'; author = & $str $_ 'author'; base = & $str $_ 'base'; head = & $str $_ 'head'; draft = ((& $str $_ 'draft') -eq 'True'); updatedAt = & $str $_ 'updatedAt' } })
+        $keep = @($List.Failed | Where-Object { $_ -in $oldRead })
+        if ($keep.Count) {
+            $have = @($items | ForEach-Object { $_.url })
+            $read = @($read + $keep | Sort-Object -Unique)
+            $items = @($items + @($oldItems | Where-Object { (($_.url -replace '^https://', '') -replace '/(pull|-/merge_requests)/\d+$', '') -in $keep -and $_.url -notin $have }) | Sort-Object url)
+        }
+        $oldSig = & $sig $oldRead $oldItems
+    }
+    if ($oldSig -and $oldSig -ceq (& $sig $read $items)) { return 'unchanged' }
+    if ($NoWrite) { return 'changed（書かない）' }
+    $text = ([ordered]@{ agentId = $id; updatedAt = (Get-NowIso); read = @($read); items = @($items) } | ConvertTo-Json -Depth 4) -replace "`r`n", "`n"
+    $lock = Enter-ControlLock $Config
+    try {
+        New-Item -ItemType Directory -Force (Split-Path -Parent $file) | Out-Null
+        Write-LoopText $file ($text + "`n")
+        Invoke-Git $repo @('add', '--', $rel) | Out-Null
+        $c = Invoke-Git $repo @('commit', '-m', "[$id] pc-prs", '--', $rel)
+        if ($c.Code -ne 0) { return "failed: commit $($c.Text.Trim())" }
+    }
+    catch { return "failed: $($_.Exception.Message)" }
+    finally { Exit-ControlLock $lock }
+    if ((Invoke-Git $repo @('status', '--porcelain')).Text.Trim()) { return 'written-local' }
+    $r = Sync-ControlRepo $Config -Message "[$id] pc-prs"
+    if ($r.Ok) { return 'written-pushed' } else { return "written-local（push できなかった: $($r.Reason)）" }
 }
 
 Export-ModuleMember -Function *

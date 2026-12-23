@@ -20,6 +20,7 @@
     3b. 自動処理（Invoke-TaskAutomation。Claude を使わない）: 完了から kick.archiveAfterDays 日経ったタスクを archived に、
        依存（depends）の「完了」の条件を満たしたタスクを done に、自分が担当のマージ待ち（review）で PR / MR がすべてマージ済み・閉じたものを doing にする。
        先頭が変わったときと、前に行ってから 10 分経ったとき（GitHub・GitLab の画面でのマージでは、指令リポジトリの先頭が変わらない）
+    3b2. 開いている PR / MR を gh・glab で集め、変わっていれば state/prs/<agentId>.json に書いて push する（kick.collectPrs。前に自動処理を行ってから 10 分経ったとき。Update-OpenPrs）
     4. 自分宛ての印があれば、kick.ps1 -Trigger now を別のプロセスで呼ぶ。印を消すか残すかは kick.ps1 が決める
        （起こした・起こせない理由が続くものは消す。ほかのセッションが動いている・上限の解除待ちは残して、次の見回りでやり直す）
   遅れは、最大で kick.pollMinutes 分 + セッションの起動の数十秒。
@@ -27,7 +28,7 @@
 .PARAMETER DryRun
   判断だけを表示する（取り込みはする。kick.ps1 も -DryRun で呼ぶ。見た先頭のコミットは記録しない）
 .PARAMETER SkipSystemChecks
-  kick.ps1 に渡す（試験用）。1a・1a2（実機のプロセス・イベント ログを見る）も飛ばす
+  kick.ps1 に渡す（試験用）。1a・1a2（実機のプロセス・イベント ログを見る）と 3b2（GitHub・GitLab を読む）も飛ばす
 .EXAMPLE
   pwsh -NoProfile -File kick-poll.ps1 -DryRun
 #>
@@ -158,6 +159,13 @@ if ($changed -or $autoDue) {
         if (Test-Path -LiteralPath $stateFile) { try { $o = [IO.File]::ReadAllText($stateFile, $utf8) | ConvertFrom-Json; $st.head = [string]$o.head; $st.checkedAt = [string]$o.checkedAt } catch { } }
         [IO.File]::WriteAllText($stateFile, ($st | ConvertTo-Json), $utf8)
     }
+}
+
+# 3b2. 開いている PR / MR を集める（ダッシュボードの「未マージの PR / MR」。20261223-loopkit-unmerged-pr-display）
+if ($autoDue -and $kick.collectPrs -and -not $SkipSystemChecks) {
+    $pl = try { Update-OpenPrs $cfg -NoWrite:$DryRun } catch { "failed: $($_.Exception.Message)" }
+    if ($DryRun) { Write-Output "INFO 開いている PR / MR: $pl" }
+    elseif ($pl -like 'written-local*' -or $pl -like 'failed*') { Write-LoopLog 'kick-poll' "開いている PR / MR の記録: $pl" }
 }
 
 # 3c. 取り込んだ版で、一時停止を見直す（ダッシュボードで止めた・解除した直後）
