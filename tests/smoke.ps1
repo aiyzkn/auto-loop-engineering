@@ -23,6 +23,8 @@ $scripts = Join-Path (Split-Path -Parent $PSScriptRoot) 'skills/auto-loop/script
 $root = Join-Path ([IO.Path]::GetTempPath()) ('auto-loop-smoke-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $root | Out-Null
 $script:fail = 0; $script:pass = 0
+# 裏で起こすプロセスの窓を隠す指定。Start-Process の -WindowStyle は Windows 以外では使えない
+$hidden = if ($IsWindows) { @{ WindowStyle = 'Hidden' } } else { @{} }
 
 function Check([string]$Name, [bool]$Cond, [string]$Detail = '') {
     if ($Cond) { $script:pass++; Write-Output "  ok   $Name" }
@@ -139,7 +141,7 @@ try {
     $oldSid = $env:CLAUDE_CODE_SESSION_ID; $oldPid = $env:CLAUDE_PID; $oldProj = $env:AUTO_LOOP_CLAUDE_PROJECTS
     $sessProj = Join-Path $root 'sess-projects'; New-Item -ItemType Directory -Force (Join-Path $sessProj 'p') | Out-Null
     $env:AUTO_LOOP_CLAUDE_PROJECTS = $sessProj
-    $holder = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 600') -PassThru -WindowStyle Hidden
+    $holder = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 600') -PassThru @hidden
     try {
         $sidX = 'sess-x-' + [Guid]::NewGuid().ToString('N').Substring(0, 8); $sidY = 'sess-y-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
         $logX = Join-Path $sessProj "p/$sidX.jsonl"; $logY = Join-Path $sessProj "p/$sidY.jsonl"
@@ -204,7 +206,7 @@ try {
         $ready = Join-Path $root 'lock-held'
         $q = { param($S) $S.Replace("'", "''") }
         $holdCmd = "Import-Module '$(& $q (Join-Path $scripts 'lib/AutoLoop.psm1'))'; `$l = Enter-ControlLock ([pscustomobject]@{ controlRepoPath = '$(& $q $a)' }); New-Item -ItemType File '$(& $q $ready)' | Out-Null; Start-Sleep -Seconds 4; Exit-ControlLock `$l"
-        $lk = Start-Process -FilePath 'pwsh' -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $holdCmd)
+        $lk = Start-Process -FilePath 'pwsh' -PassThru @hidden -ArgumentList @('-NoProfile', '-Command', $holdCmd)
         for ($w = 0; $w -lt 150 -and -not (Test-Path $ready); $w++) { Start-Sleep -Milliseconds 100 }
         $blocked = $false
         try { $l2 = Enter-ControlLock ([pscustomobject]@{ controlRepoPath = $a }) -TimeoutSeconds 1; Exit-ControlLock $l2 } catch { $blocked = $true }
