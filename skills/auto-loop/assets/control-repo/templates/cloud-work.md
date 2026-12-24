@@ -52,7 +52,7 @@
    - 「you don't have access」などで拒否されたら、下の「# リポジトリに届かないとき」に従う
    - 開けたら、gh api repos/<owner>/<repo> --jq .permissions.push を見る。書き込みが要るのに false なら、同じく「# リポジトリに届かないとき」に従う
 5. 進める。作業ブランチは project.md の「進め方」の名前で、基準ブランチから切る。project.md の「検証の方法」を行い、できなかった検証は「未確認・推測」に書く
-   - stage が implement 以上なら、PR を出して URL を「成果物」に書き、status を review にする。merge なら、検証が通ったものをマージする
+   - stage が implement 以上なら、PR を出して URL を「成果物」に書き、AGENTS.md の「作業中」のとおり利用者を担当者（assignee）に付け、status を review にする。merge なら、検証が通ったものをマージする
    - PC でしかできない部分（AGENTS.md の「担当の割り当て」）が残ったら、済んだところまでを push し、「現在地」に残りの作業を書き、assignee を PC のエージェントの ID に、status を ready に、claimed_by・claimed_at を空にして渡す
    - 利用者の判断が要るときは、「利用者への質問と回答」に書いて status を waiting にし、wait を書く。推奨を決められる判断は、推奨で進めて「決定事項」に残す
    - この実行で終わりそうになければ、区切りで止める。「現在地」に次の一手と作業ブランチを書き、status は doing のままにする（次の実行が続ける）
