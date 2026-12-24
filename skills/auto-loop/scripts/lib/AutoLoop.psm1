@@ -2655,13 +2655,13 @@ function Format-LoopPause {
     return "エージェントの一時停止中（$until$(if ($Pause.By) { "。$($Pause.By) が設定" })$(if ($Pause.Reason) { "。理由: $($Pause.Reason)" })）"
 }
 
-# 一時停止を書く・消す。state/pause.json だけをコミットし、作業ツリーにほかの変更が無ければ push する（Remove-KickRequest と同じ考え方）。
-# Until を省くと消す（解除）。戻り値: 'written-pushed' / 'written-local…' / 'removed-pushed' / 'removed-local…' / 'absent' / 'failed: …'
-function Set-LoopPause {
-    param($Config, $Until = $null, [switch]$Clear, [string]$By = '', [string]$Reason = '')
+# 期限つきの設定（state/pause.json・state/boost.json）を書く・消す。そのファイルだけをコミットし、作業ツリーにほかの変更が無ければ push する（Remove-KickRequest と同じ考え方）。
+# 戻り値: 'written-pushed' / 'written-local…' / 'removed-pushed' / 'removed-local…' / 'absent' / 'failed: …'
+function Set-ControlPeriod {
+    param($Config, [ValidateSet('pause', 'boost')][string]$Name, $Until = $null, [switch]$Clear, [string]$By = '', [string]$Reason = '', [System.Collections.IDictionary]$Extra = @{})
     $repo = [string]$Config.controlRepoPath
     $id = [string]$Config.agentId
-    $rel = 'state/pause.json'
+    $rel = "state/$Name.json"
     $file = Join-Path $repo $rel
     $kind = 'written'
     $lock = Enter-ControlLock $Config
@@ -2674,24 +2674,89 @@ function Set-LoopPause {
                 if ($rm.Code -ne 0) { return "failed: rm $($rm.Text.Trim())" }
             }
             else { Remove-Item -LiteralPath $file -Force; return 'removed-local（コミットされていない印）' }
-            $msg = "[$id] pause: 解除"
+            $msg = "[$id] ${Name}: 解除"
         }
         else {
             $u = if ($Until -is [datetimeoffset]) { $Until } elseif ($Until -is [datetime]) { [datetimeoffset]$Until } else { $null }
             if (-not $u) { return 'failed: 期限（Until）が要る' }
             New-Item -ItemType Directory -Force (Split-Path -Parent $file) | Out-Null
-            $doc = [ordered]@{ until = $u.ToString('yyyy-MM-ddTHH:mm:sszzz'); by = $(if ($By) { $By } else { $id }); reason = $Reason; setAt = (Get-NowIso) }
+            $doc = [ordered]@{ until = $u.ToString('yyyy-MM-ddTHH:mm:sszzz') }
+            foreach ($k in $Extra.Keys) { $doc[$k] = $Extra[$k] }
+            $doc.by = $(if ($By) { $By } else { $id }); $doc.reason = $Reason; $doc.setAt = (Get-NowIso)
             Write-LoopText $file ((($doc | ConvertTo-Json) -replace "`r`n", "`n") + "`n")
             Invoke-Git $repo @('add', '--', $rel) | Out-Null
-            $msg = "[$id] pause: $($u.ToString('yyyy-MM-dd HH:mm')) まで"
+            $msg = "[$id] ${Name}: $($u.ToString('yyyy-MM-dd HH:mm')) まで"
         }
         $c = Invoke-Git $repo @('commit', '-m', $msg, '--', $rel)
         if ($c.Code -ne 0) { return "failed: commit $($c.Text.Trim())" }
     }
     finally { Exit-ControlLock $lock }
     if ((Invoke-Git $repo @('status', '--porcelain')).Text.Trim()) { return "$kind-local（ほかの変更があるので push していない。sync.ps1 で送る）" }
-    $r = Sync-ControlRepo $Config -Message "[$id] pause"
+    $r = Sync-ControlRepo $Config -Message "[$id] $Name"
     if ($r.Ok) { return "$kind-pushed" } else { return "$kind-local（push できなかった: $($r.Reason)）" }
+}
+
+# 一時停止を書く・消す（Clear）。戻り値は Set-ControlPeriod
+function Set-LoopPause {
+    param($Config, $Until = $null, [switch]$Clear, [string]$By = '', [string]$Reason = '')
+    return Set-ControlPeriod $Config -Name pause -Until $Until -Clear:$Clear -By $By -Reason $Reason
+}
+
+# ---- 並列数を上げる期間（指令リポジトリの state/boost.json。20261224-boost-parallel-period） ----
+# 使用上限に余裕がある期間（上限が 2 倍のときなど）だけ、同じ PC で同時に手を動かすセッションの数を 1 から sessions に上げる。一時停止と対になる。
+# 形: { "until": "<ISO。この時刻まで>", "sessions": 2〜4, "by": …, "reason": …, "setAt": … }
+# until が過ぎた・空・読めないときは、上げない（一時停止とは逆に、枠を使わない側に倒す）。sessions は 2〜4 に収める
+$script:BoostMinSessions = 2
+$script:BoostMaxSessions = 4
+function Get-LoopBoost {
+    param($Config, [datetimeoffset]$Now = [datetimeoffset]::Now)
+    $file = Join-Path ([string]$Config.controlRepoPath) 'state/boost.json'
+    $b = [pscustomobject]@{ Active = $false; Until = $null; UntilText = ''; Sessions = 1; By = ''; Reason = ''; SetAt = ''; Exists = $false; Expired = $false; Path = $file }
+    if (-not (Test-Path -LiteralPath $file)) { return $b }
+    $b.Exists = $true
+    $j = $null
+    try { $j = [IO.File]::ReadAllText($file, $script:Utf8NoBom) | ConvertFrom-Json } catch { return $b }
+    $get = { param($n) if ($j -and $j.PSObject.Properties[$n] -and $null -ne $j.$n) { $j.$n } else { $null } }
+    $b.UntilText = ConvertTo-IsoText (& $get 'until')
+    $b.By = [string](& $get 'by'); $b.Reason = [string](& $get 'reason'); $b.SetAt = ConvertTo-IsoText (& $get 'setAt')
+    $n = 0
+    if (-not [int]::TryParse([string](& $get 'sessions'), [ref]$n)) { return $b }
+    try { $b.Until = [datetimeoffset]::Parse($b.UntilText, [Globalization.CultureInfo]::InvariantCulture) } catch { return $b }
+    $b.Expired = ($b.Until -le $Now)
+    if (-not $b.Expired -and $n -ge $script:BoostMinSessions) { $b.Active = $true; $b.Sessions = [math]::Min($n, $script:BoostMaxSessions) }
+    return $b
+}
+
+function Format-LoopBoost {
+    param($Boost)
+    if (-not $Boost -or -not $Boost.Active) { return '' }
+    return "並列数を上げている（同じ PC で $($Boost.Sessions) セッションまで、$($Boost.Until.LocalDateTime.ToString('yyyy-MM-dd HH:mm')) まで$(if ($Boost.By) { "。$($Boost.By) が設定" })$(if ($Boost.Reason) { "。理由: $($Boost.Reason)" })）"
+}
+
+# 並列数を上げる期間を書く・消す（Clear）。戻り値は Set-ControlPeriod
+function Set-LoopBoost {
+    param($Config, $Until = $null, [int]$Sessions = 2, [switch]$Clear, [string]$By = '', [string]$Reason = '')
+    if (-not $Clear -and ($Sessions -lt $script:BoostMinSessions -or $Sessions -gt $script:BoostMaxSessions)) { return "failed: セッションの数は $script:BoostMinSessions〜$script:BoostMaxSessions" }
+    return Set-ControlPeriod $Config -Name boost -Until $Until -Clear:$Clear -By $By -Reason $Reason -Extra @{ sessions = $Sessions }
+}
+
+# いま同じ PC で同時に手を動かしてよいセッションの数（ふだんは 1）
+function Get-SessionLimit { param($Config) $b = try { Get-LoopBoost $Config } catch { $null }; if ($b -and $b.Active) { return [int]$b.Sessions } else { return 1 } }
+
+# 期限の引数（日数、または日付・日時の文字列）を [datetimeoffset] にする。日付だけなら、その日の終わり（翌日 0:00）まで。読めない・過去なら投げる（pause.ps1・boost.ps1）
+function ConvertTo-PeriodEnd {
+    param([double]$Days = 0, [string]$Until = '')
+    if ($Days -gt 0) { return [datetimeoffset]::Now.AddDays($Days) }
+    $s = $Until.Trim()
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $none = [Globalization.DateTimeStyles]::None
+    $d = [datetime]::MinValue; $o = [datetimeoffset]::MinValue
+    if ([datetime]::TryParseExact($s, 'yyyy-MM-dd', $inv, $none, [ref]$d)) { $at = [datetimeoffset]$d.AddDays(1) }
+    elseif ([datetime]::TryParseExact($s, [string[]]@('yyyy-MM-ddTHH:mm', 'yyyy-MM-dd HH:mm', 'yyyy-MM-ddTHH:mm:ss', 'yyyy-MM-dd HH:mm:ss'), $inv, $none, [ref]$d)) { $at = [datetimeoffset]$d }
+    elseif ([datetimeoffset]::TryParse($s, $inv, $none, [ref]$o)) { $at = $o }
+    else { throw "-Until の形が読めない（$s）。例 2026-12-25 / 2026-12-25T09:00" }
+    if ($at -le [datetimeoffset]::Now) { throw "-Until が過去（$($at.ToString('yyyy-MM-dd HH:mm'))）" }
+    return $at
 }
 
 # 一時停止で、この PC が止めたもの（解除で戻すのは、自分が止めたものだけ）。~/.claude/auto-loop/state/pause-local.json

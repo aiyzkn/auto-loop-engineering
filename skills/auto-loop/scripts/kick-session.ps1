@@ -134,7 +134,9 @@ try {
     $code = $LASTEXITCODE
 }
 finally {
-    if (Test-Path -LiteralPath $runFile) { Remove-Item -LiteralPath $runFile -Force -ErrorAction SilentlyContinue }
+    # 並列数を上げている間は、あとから起きたセッションが印を書き換えている。自分の印だけを消す
+    $mark = try { [IO.File]::ReadAllText($runFile, $utf8) | ConvertFrom-Json } catch { $null }
+    if (-not $mark -or [string]$mark.sessionId -eq $SessionId) { Remove-Item -LiteralPath $runFile -Force -ErrorAction SilentlyContinue }
     if ($IsWindows) {
         [AutoLoopKick.Power]::Release($power)
         [AutoLoopKick.Power]::SetThreadExecutionState([uint32]'0x80000000') | Out-Null

@@ -139,7 +139,18 @@ $syncPause = {
 }
 & $syncPause
 
-if (-not $changed -and -not $autoDue -and -not $prsDue -and -not (Test-Path -LiteralPath $reqFile)) {
+# 1e. 並列数を上げる期間（state/boost.json）: およそ 10 分ごとに kick.ps1 を呼び、空きがあれば 1 本ずつ増やす（数・上限・緊急などの判断は kick.ps1）
+$boostFile = Join-Path (Get-LoopHome) 'state/boost-poll.json'
+$testBoost = {
+    $b = try { Get-LoopBoost $cfg } catch { $null }
+    if (-not $b -or -not $b.Active -or ($pause -and $pause.Active)) { return $false }
+    $at = $null
+    if (Test-Path -LiteralPath $boostFile) { try { $at = [datetimeoffset]::Parse([string]([IO.File]::ReadAllText($boostFile, $utf8) | ConvertFrom-Json).at, [Globalization.CultureInfo]::InvariantCulture) } catch { } }
+    return ((-not $at) -or (([datetimeoffset]::Now - $at).TotalMinutes -ge 10))
+}
+$boostDue = & $testBoost
+
+if (-not $changed -and -not $autoDue -and -not $prsDue -and -not $boostDue -and -not (Test-Path -LiteralPath $reqFile)) {
     if ($DryRun) { Write-Output "SKIP 指令リポジトリの先頭は前と同じ（$(if ($head) { $head.Substring(0, 7) } else { '不明' })）で、即時実行の印も無い" }
     exit 0
 }
@@ -177,19 +188,25 @@ elseif ($prsDue) {
 }
 
 # 3c. 取り込んだ版で、一時停止を見直す（ダッシュボードで止めた・解除した直後）
-if ($changed) { & $syncPause }
+if ($changed) { & $syncPause; $boostDue = & $testBoost }
 
-# 4. 自分宛ての印
-if (-not (Test-Path -LiteralPath $reqFile)) {
+# 4. 自分宛ての印。無ければ、並列数を上げる期間の空きを見る（1e）
+$byBoost = $false
+if (-not (Test-Path -LiteralPath $reqFile) -and $boostDue) {
+    $byBoost = $true
+    if (-not $DryRun) { [IO.File]::WriteAllText($boostFile, ([ordered]@{ at = (Get-NowIso) } | ConvertTo-Json), $utf8) }
+}
+elseif (-not (Test-Path -LiteralPath $reqFile)) {
     if ($DryRun) { Write-Output 'SKIP 即時実行の印が無い（取り込み済み）' }
     exit 0
 }
-$kickArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'kick.ps1'), '-Trigger', 'now')
+$kickArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'kick.ps1'))
+if (-not $byBoost) { $kickArgs += @('-Trigger', 'now') }
 if ($DryRun) { $kickArgs += '-DryRun' }
 if ($SkipSystemChecks) { $kickArgs += '-SkipSystemChecks' }
 $shell = (Get-Process -Id $PID).Path
 $out = & $shell @kickArgs 2>&1 | ForEach-Object { "$_" }
 $text = ($out -join "`n").Trim()
-Write-LoopLog 'kick-poll' "即時実行の印を見つけて kick.ps1 -Trigger now を呼んだ: $(($text -split "`n")[-1])"
+Write-LoopLog 'kick-poll' "$(if ($byBoost) { '並列数を上げている期間なので kick.ps1 を呼んだ' } else { '即時実行の印を見つけて kick.ps1 -Trigger now を呼んだ' }): $(($text -split "`n")[-1])"
 Write-Output $text
 exit 0

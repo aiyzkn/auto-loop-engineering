@@ -66,20 +66,7 @@ if ($modes.Count -eq 0) {
 
 # 期限を決める
 $untilAt = $null
-if ($Days -gt 0) { $untilAt = [datetimeoffset]::Now.AddDays($Days) }
-elseif ($Until) {
-    $s = $Until.Trim()
-    $inv = [Globalization.CultureInfo]::InvariantCulture
-    $d = [datetime]::MinValue
-    if ([datetime]::TryParseExact($s, 'yyyy-MM-dd', $inv, [Globalization.DateTimeStyles]::None, [ref]$d)) { $untilAt = [datetimeoffset]$d.AddDays(1) }
-    elseif ([datetime]::TryParseExact($s, @('yyyy-MM-ddTHH:mm', 'yyyy-MM-dd HH:mm', 'yyyy-MM-ddTHH:mm:ss', 'yyyy-MM-dd HH:mm:ss'), $inv, [Globalization.DateTimeStyles]::None, [ref]$d)) { $untilAt = [datetimeoffset]$d }
-    else {
-        $o = [datetimeoffset]::MinValue
-        if ([datetimeoffset]::TryParse($s, $inv, [Globalization.DateTimeStyles]::None, [ref]$o)) { $untilAt = $o }
-        else { Write-Output "NG -Until の形が読めない（$s）。例 2026-12-25 / 2026-12-25T09:00"; exit 1 }
-    }
-    if ($untilAt -le [datetimeoffset]::Now) { Write-Output "NG -Until が過去（$($untilAt.ToString('yyyy-MM-dd HH:mm'))）"; exit 1 }
-}
+if (-not $Off) { try { $untilAt = ConvertTo-PeriodEnd -Days $Days -Until $Until } catch { Write-Output "NG $($_.Exception.Message)"; exit 1 } }
 
 # 先に取り込む（ダッシュボードが書いた版と重ねない）
 $u = Update-ControlRepo $cfg
