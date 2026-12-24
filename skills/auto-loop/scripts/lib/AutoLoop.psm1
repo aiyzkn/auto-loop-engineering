@@ -944,7 +944,8 @@ function Get-BusySessions {
 function Get-RecordTime {
     param($Record)
     if (-not ($Record.PSObject.Properties['timestamp'] -and $Record.timestamp)) { return $null }
-    try { return ([datetimeoffset]::Parse([string]$Record.timestamp)).LocalDateTime } catch { return $null }
+    # ConvertFrom-Json が DateTime（UTC）に変えた値を [string] にすると、タイムゾーンが落ちてローカル時刻と読み違える
+    return ConvertTo-LocalTime $Record.timestamp
 }
 
 # セッションの記録の 1 行が利用上限の記録か（auto-resume-global の Test-LimitRecord と同じ判定）。上限なら次を、違えば $null を返す。

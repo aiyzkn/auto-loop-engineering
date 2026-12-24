@@ -976,6 +976,10 @@ try {
     $expWeek = $weekAt.ToString('MM/dd HH:mm')
     Check '5 時間と週の上限が両方なら、遅いほう（週）の解除時刻で見送る' ($kl5.Text -match 'SKIP 上限の解除待ち（セッションの記録: seven_day、解除 ' + [regex]::Escape($expWeek)) $kl5.Text
     Import-Module (Join-Path $scripts 'lib/AutoLoop.psm1') -Force
+    # 記録の timestamp（UTC）は、この PC のタイムゾーンに直して返す（UTC の環境では、直し忘れを見つけられない）
+    $atRec = Get-LimitRecordInfo ('{"type":"assistant","timestamp":"2026-01-15T12:00:00.000Z","apiError":"usage_limit_reached"}' | ConvertFrom-Json)
+    $atExp = [DateTimeOffset]::new(2026, 1, 15, 12, 0, 0, [TimeSpan]::Zero).LocalDateTime
+    Check '上限の記録の時刻は、この PC の時刻になる' ($atRec.At -eq $atExp) "$($atRec.At) / $atExp"
     (Get-Item $lFile).LastWriteTime = (Get-Date).AddHours(-200); (Get-Item $oFile).LastWriteTime = (Get-Date).AddHours(-200)
     Check '調べる範囲（LookbackHours）より前に書かれた記録は読まない' ($null -eq (Find-PendingLimit -ProjectsDir $projFake -LookbackHours 170))
     Check '範囲を広げれば読む' ((Find-PendingLimit -ProjectsDir $projFake -LookbackHours 300).Kind -eq 'seven_day')
@@ -1013,10 +1017,12 @@ try {
     $times = '03:00,09:00,15:00,21:00'
     Check '確認の復帰: 次の時刻（同じ日の次・日をまたぐ・並びが乱れていても・読めない時刻は飛ばす）' ((Get-CheckWakeSlot $times -Now $cn) -eq [datetime]'2026-12-12T15:00:00' -and (Get-CheckWakeSlot $times -Now ([datetime]'2026-12-12T21:00:00')) -eq [datetime]'2026-12-13T03:00:00' -and (Get-CheckWakeSlot '21:00, 3:00 x 25:00' -Now $cn) -eq [datetime]'2026-12-12T21:00:00' -and $null -eq (Get-CheckWakeSlot '' -Now $cn))
     Check '確認の復帰: 上限の解除（BlockedUntil）までの時刻は飛ばす' ((Get-CheckWakeSlot $times -Now $cn -BlockedUntil ([datetime]'2026-12-15T08:10:00')) -eq [datetime]'2026-12-15T09:00:00' -and (Get-CheckWakeSlot $times -Now $cn -BlockedUntil ([datetime]'2026-12-12T08:00:00')) -eq [datetime]'2026-12-12T15:00:00')
+    # 利用率の控えの時刻は +09:00 なので、「いま」も同じ瞬間をこの PC の時刻にする（+09:00 より東では、時差の分だけ前後が変わる）
+    $un = [datetimeoffset]::Parse('2026-12-12T10:00:00+09:00').LocalDateTime
     $uFull = @{ capturedAt = '2026-12-12T09:00:00+09:00'; fiveHour = @{ usedPercentage = 40; resetsAt = '2026-12-12T12:00:00+09:00' }; sevenDay = @{ usedPercentage = 100; resetsAt = '2026-12-15T08:00:00+09:00' } }
     $uOk = @{ capturedAt = '2026-12-12T09:00:00+09:00'; sevenDay = @{ usedPercentage = 99.5; resetsAt = '2026-12-15T08:00:00+09:00' } }
     $uPast = @{ capturedAt = '2026-12-12T09:00:00+09:00'; fiveHour = @{ usedPercentage = 100; resetsAt = '2026-12-12T09:30:00+09:00' } }
-    Check '確認の復帰: 使い切った窓（100%）の解除がまだ先なら、その時刻まで飛ばす（使い切っていない・解除済みなら飛ばさない）' ((Get-UsageBlockedUntil $uFull -Now $cn) -eq ([datetimeoffset]::Parse('2026-12-15T08:00:00+09:00')).LocalDateTime -and $null -eq (Get-UsageBlockedUntil $uOk -Now $cn) -and $null -eq (Get-UsageBlockedUntil $uPast -Now $cn) -and $null -eq (Get-UsageBlockedUntil $null))
+    Check '確認の復帰: 使い切った窓（100%）の解除がまだ先なら、その時刻まで飛ばす（使い切っていない・解除済みなら飛ばさない）' ((Get-UsageBlockedUntil $uFull -Now $un) -eq ([datetimeoffset]::Parse('2026-12-15T08:00:00+09:00')).LocalDateTime -and $null -eq (Get-UsageBlockedUntil $uOk -Now $un) -and $null -eq (Get-UsageBlockedUntil $uPast -Now $un) -and $null -eq (Get-UsageBlockedUntil $null))
     $xc = [xml](New-KickTaskXml -Kind check -KickScript 'C:\x y\kick.ps1' -Shell 'C:\pwsh.exe' -User 'PC\me' -At ([datetime]'2026-12-12T15:00:00'))
     Check 'タスクの XML: 確認の復帰は 1 回だけのトリガーで PC を起こし、-Trigger check' ($xc.Task.Settings.WakeToRun -eq 'true' -and $xc.Task.Triggers.TimeTrigger.StartBoundary -eq '2026-12-12T15:00:00' -and -not $xc.Task.Triggers.TimeTrigger.Repetition -and $xc.Task.Actions.Exec.Arguments -match '-Trigger check$')
     $cwD = Sync-CheckWakeTask -Kick ([pscustomobject]@{ enabled = $true; checkWakeTimes = $times }) -KickScript 'C:\k.ps1' -NoWrite -Now $cn
