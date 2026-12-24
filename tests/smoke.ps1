@@ -827,6 +827,55 @@ try {
     Check '一時停止: 日付だけの期限はその日の終わりまで・利用者が置いた disabled は消さない' ($pz3.Code -eq 0 -and $pz3u -like '2099-01-02T00:00:00*' -and $pz4.Code -eq 0 -and (Test-Path $arMark)) "$($pz3.Text)`n$pz3u`n$($pz4.Text)"
     Remove-Item $arMark -Force
 
+    # 並列数を上げる期間（state/boost.json。20261224-boost-parallel-period）
+    $bsFile = Join-Path $a 'state/boost.json'
+    $bs0 = @((Run 'a' 'boost.ps1' @('-Sessions', '3')), (Run 'a' 'boost.ps1' @('-Days', '1', '-Sessions', '9')), (Run 'a' 'boost.ps1' @('-Until', '2000-01-01')), (Run 'a' 'boost.ps1' @('-Days', '1', '-Off')))
+    Check '並列数: 期限なし・範囲の外・過去の期限・重なった指定は受け付けない' (@($bs0 | Where-Object { $_.Code -ne 1 }).Count -eq 0 -and -not (Test-Path $bsFile)) (($bs0 | ForEach-Object { $_.Text }) -join "`n")
+    foreach ($n in 'w1', 'w2') { [IO.File]::WriteAllText((Join-Path $projFake "p1/$n.jsonl"), "$recUser`n$recTool`n", $utf8) }
+    $bk0 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Force')
+    $bs1 = Run 'a' 'boost.ps1' @('-Days', '2', '-Sessions', '3', '-Reason', '試験の増量')
+    $bsJ = if (Test-Path $bsFile) { Get-Content $bsFile -Raw | ConvertFrom-Json } else { $null }
+    Check '並列数: boost.ps1 が state/boost.json だけを書いてコミットする' ($bs1.Code -eq 0 -and $bsJ -and $bsJ.sessions -eq 3 -and $bsJ.reason -eq '試験の増量' -and (Gx $a @('log', '-1', '--format=%s', '--', 'state/boost.json')) -match 'boost: .* まで') $bs1.Text
+    $bk1 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Force')
+    Check '並列数: ふだんは 1 本でも動いていれば見送り、期間中は空きがあれば起こす' ($bk0.Text -match 'SKIP ほかのセッションが動いている' -and $bk1.Text -match 'KICK work' -and $bk1.Text -match '並列 3 / 3 本目') "$($bk0.Text)`n$($bk1.Text)"
+    [IO.File]::WriteAllText((Join-Path $projFake 'p1/w3.jsonl'), "$recUser`n$recTool`n", $utf8)
+    $bk2 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Force')
+    Check '並列数: 設定の数に達していれば見送る' ($bk2.Text -match 'SKIP 同時に動かすセッションの数に達している（3 / 3') $bk2.Text
+    Remove-Item (Join-Path $projFake 'p1/w3.jsonl') -Force
+    $bst = (Run 'a' 'status.ps1' @('-Json', '-NoPull')).Text | ConvertFrom-Json
+    $bstT = (Run 'a' 'status.ps1' @('-NoPull')).Text
+    Check '並列数: 一覧に出る（JSON の boost・parallel と、文の 1 行）' ($bst.boost.active -eq $true -and $bst.boost.sessions -eq 3 -and $bst.parallel.limit -eq 3 -and $bst.parallel.canStart -eq $true -and $bstT -match '並列数を上げている（同じ PC で 3 セッションまで') $bstT
+    # 緊急・単独を、この PC の別のセッションが着手中なら増やさない
+    $soloKeep = [IO.File]::ReadAllText($soloFile, $utf8); $hotKeep = [IO.File]::ReadAllText($hotFile, $utf8)
+    [IO.File]::WriteAllText($soloFile, ($soloOrig -replace '(?m)^status:.*$', 'status: doing' -replace '(?m)^claimed_by:.*$', 'claimed_by: pc-a-claude'), $utf8)
+    [IO.File]::WriteAllText($hotFile, ($hotOrig -replace '(?m)^status:.*$', 'status: dropped'), $utf8)
+    $bMark = Join-Path $root "home-a/state/active/demo--$soloId.json"
+    New-Item -ItemType Directory -Force (Split-Path -Parent $bMark) | Out-Null
+    [IO.File]::WriteAllText($bMark, (@{ task = $soloId; project = 'demo'; file = "projects/demo/tasks/$soloId.md"; agentId = 'pc-a-claude'; cwd = $a; claimedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); sessionId = 'w1'; pid = $PID; processStart = (Get-Process -Id $PID).StartTime.ToString('o') } | ConvertTo-Json), $utf8)
+    $bk3 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Force')
+    Check '並列数: この PC の別のセッションが単独のタスクを着手中なら増やさない' ($bk3.Text -match 'SKIP この PC の別のセッションが緊急・単独のタスクを着手中') $bk3.Text
+    Remove-Item $bMark -Force; [IO.File]::WriteAllText($soloFile, $soloKeep, $utf8); [IO.File]::WriteAllText($hotFile, $hotKeep, $utf8)
+    # 見回り: 期間中は、即時実行の印が無くても kick.ps1 を呼ぶ（10 分に 1 回）
+    $bpFile = Join-Path $root 'home-a/state/boost-poll.json'
+    $bp1 = Run 'a' 'kick-poll.ps1' @('-DryRun', '-SkipSystemChecks')
+    [IO.File]::WriteAllText($bpFile, (@{ at = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz') } | ConvertTo-Json), $utf8)
+    $bp2 = Run 'a' 'kick-poll.ps1' @('-DryRun', '-SkipSystemChecks')
+    Remove-Item $bpFile -Force
+    Check '並列数: 見回りが空きを見て kick.ps1 を呼ぶ（10 分に 1 回）' ($bp1.Text -match 'INFO 上限の窓|SKIP 前に起こしてから|KICK work' -and $bp2.Text -match 'SKIP (即時実行の印が無い|指令リポジトリの先頭は前と同じ)') "$($bp1.Text)`n---`n$($bp2.Text)"
+    # 一時停止が優先・期限切れや読めない値はふだんの数
+    $bpz = Run 'a' 'pause.ps1' @('-Days', '1')
+    $bk4 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks')
+    $bpo = Run 'a' 'pause.ps1' @('-Off')
+    Check '並列数: 一時停止が優先' ($bpz.Code -eq 0 -and $bk4.Text -match 'SKIP エージェントの一時停止中' -and $bpo.Code -eq 0) $bk4.Text
+    $limits = @()
+    foreach ($x in @('{ "until": "", "sessions": 3 }', '{ "until": "いつか", "sessions": 3 }', '{ broken', (@{ until = (Get-Date).AddMinutes(-5).ToString('yyyy-MM-ddTHH:mm:sszzz'); sessions = 3 } | ConvertTo-Json), (@{ until = (Get-Date).AddDays(1).ToString('yyyy-MM-ddTHH:mm:sszzz'); sessions = 'x' } | ConvertTo-Json), (@{ until = (Get-Date).AddDays(1).ToString('yyyy-MM-ddTHH:mm:sszzz'); sessions = 99 } | ConvertTo-Json))) {
+        [IO.File]::WriteAllText($bsFile, $x, $utf8); $limits += Get-SessionLimit $cfgP
+    }
+    Check '並列数: 期限が無い・読めない・期限切れ・数が読めないなら 1、多すぎる数は 4 まで' (($limits -join ',') -eq '1,1,1,1,1,4') ($limits -join ',')
+    Gx $a @('checkout', '--', 'state/boost.json') | Out-Null
+    $bs2 = Run 'a' 'boost.ps1' @('-Off')
+    Check '並列数: -Off で state/boost.json を消し、ふだんの数に戻る' ($bs2.Code -eq 0 -and -not (Test-Path $bsFile) -and (Get-SessionLimit $cfgP) -eq 1) $bs2.Text
+    foreach ($n in 'w1', 'w2') { Remove-Item (Join-Path $projFake "p1/$n.jsonl") -Force }
 
     # 即時実行の印（ダッシュボードの「いま実行」「このタスクを実行」。state/kick/<ID>.json）
     $kn0 = Run 'a' 'kick.ps1' @('-DryRun', '-SkipSystemChecks', '-Trigger', 'now')

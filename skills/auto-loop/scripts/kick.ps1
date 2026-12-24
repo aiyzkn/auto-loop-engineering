@@ -296,7 +296,9 @@ if ($kick.settledCloseMinutes -gt 0 -and $kick.settledCloseResumed -and ($IsWind
     }
 }
 
-# 3. 動いているセッション
+# 3. 動いているセッション。同時に動かしてよい数は、ふだん 1、並列数を上げる期間（state/boost.json）だけ 2〜4（Get-SessionLimit。20261224-boost-parallel-period）
+$maxSessions = Get-SessionLimit $cfg
+$startingId = ''   # 前に起こしたセッションのうち、動いているもの（記録がまだ無くても 1 本と数える）
 if (-not $SkipSystemChecks) {
     if (Test-Path -LiteralPath $runFile) {
         $run = $null
@@ -307,8 +309,9 @@ if (-not $SkipSystemChecks) {
             $runLog = @()
             if ($run.sessionId -and (Test-Path -LiteralPath $projects)) { $runLog = @(Get-ChildItem -LiteralPath $projects -Recurse -File -Filter "$($run.sessionId).jsonl" -ErrorAction SilentlyContinue | Select-Object -First 1) }
             if ($runLog.Count -gt 0) { $runState = (Get-SessionActivity -Path $runLog[0].FullName -BusyMinutes ([double]$kick.busyMinutes) -LongToolMinutes ([double]$kick.longToolMinutes)).State }
-            if ($runState -eq 'working') { Skip "前に起こしたセッションが動いている（pid $($run.pid)、$($run.startedAt) から$(Get-SelfSessionNote ([string]$run.sessionId))）" -Retry }
-            Write-LoopLog 'kick' "前に起こしたセッションは手が止まっている（$runState、pid $($run.pid)）。数えない"
+            if ($runState -eq 'working' -and $maxSessions -gt 1) { $startingId = [string]$run.sessionId }
+            elseif ($runState -eq 'working') { Skip "前に起こしたセッションが動いている（pid $($run.pid)、$($run.startedAt) から$(Get-SelfSessionNote ([string]$run.sessionId))）" -Retry }
+            else { Write-LoopLog 'kick' "前に起こしたセッションは手が止まっている（$runState、pid $($run.pid)）。数えない" }
         }
         elseif (-not $DryRun) { Remove-Item -LiteralPath $runFile -Force -ErrorAction SilentlyContinue }   # 印だけが残っている（再起動など）
     }
@@ -327,6 +330,7 @@ if (-not $Force) {
 
 # 5. ほかのセッションが手を動かしている（共倒れを防ぐ。AGENTS.md 7.3）。手が止まっているものは数えない
 $idleNote = ''
+$workingCount = 0
 if ($kick.busyMinutes -gt 0) {
     # claude のプロセスが 1 つも無ければ、記録を読むまでもなく動いていない（試験では飛ばす）
     $anyClaude = $true
@@ -336,7 +340,9 @@ if ($kick.busyMinutes -gt 0) {
         $counts = [ordered]@{ working = $busy.Working.Count; 'waiting-input' = 0; limit = 0; empty = 0; stale = 0 }
         foreach ($g in @($busy.Idle | Group-Object State)) { $counts[$g.Name] = $g.Count }
         $script:pcStatus.sessions = $counts
-        if ($busy.Working.Count -gt 0) {
+        $workingCount = $busy.Working.Count + $(if ($startingId -and $startingId -notin @($busy.Working.SessionId)) { 1 } else { 0 })
+        if ($maxSessions -gt 1 -and $workingCount -ge $maxSessions) { Skip "同時に動かすセッションの数に達している（$workingCount / $maxSessions。$(Format-LoopBoost (Get-LoopBoost $cfg))）" -Retry }
+        if ($maxSessions -le 1 -and $busy.Working.Count -gt 0) {
             $w = $busy.Working[0]
             Skip "ほかのセッションが動いている（$($w.Project) の $($w.SessionId.Substring(0, [math]::Min(8, $w.SessionId.Length)))、$($kick.busyMinutes) 分の内に作業の記録がある。ほか $($busy.Working.Count - 1) 件$(Get-SelfSessionNote ([string]$w.SessionId))）" -Retry
         }
@@ -369,6 +375,12 @@ $pullNote += $idleNote
 if (-not $Force) {
     $pause = try { Get-LoopPause $cfg } catch { $null }
     if ($pause -and $pause.Active) { $script:pcStatus.pausedUntil = $pause.UntilText; Skip (Format-LoopPause $pause) }
+}
+# 並列数も、取り込んだ版で見直す（期限の前に戻された直後など）
+if ($workingCount -gt 0) {
+    $maxSessions = Get-SessionLimit $cfg
+    if ($workingCount -ge $maxSessions) { Skip "ほかのセッションが動いている（$workingCount 本。同時に動かす数は $maxSessions）" -Retry }
+    $pullNote += "。並列 $($workingCount + 1) / $maxSessions 本目"
 }
 $allTasks = @(Get-LoopTasks $cfg)
 # 一時停止（paused）のタスクは、やることに数えない（着手・再開・即時実行のどれでも起こさない）
@@ -447,6 +459,9 @@ if ($excl.Count) {
         if (-not (@($excl.id) -contains $reqTask) -and -not ($rp.Count -and $rp[0].priority -eq 'urgent')) {
             Skip "同じアカウントで緊急・単独のタスクが着手中のため、指定のタスク $reqTask は起こさない（$summary）" -Retry
         }
+    }
+    elseif ($exclMine.Count -and $urgent -eq 0 -and @($exclMine | Where-Object { $_.id -notin $heldByOther -and $_.id -notin $heldByKept }).Count -eq 0) {
+        Skip "この PC の別のセッションが緊急・単独のタスクを着手中（$summary）" -Retry   # 並列数を上げていても、緊急・単独の間は増やさない
     }
     elseif ($exclMine.Count -eq 0 -and $urgent -eq 0) {
         Skip "同じアカウントのほかのエージェントが緊急・単独のタスクを着手中（$summary）" -Retry

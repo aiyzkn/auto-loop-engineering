@@ -152,6 +152,7 @@
 
 - **緊急・単独の着手中**: `priority` が `urgent` / `solo` のタスクが `doing` の間（担当が同じ Claude アカウントのエージェント。[roster.md](roster.md) の「AI のアカウント」が同じもの。空・例のままなら、Claude のエージェントは全部同じアカウントとみなす）は、そのタスク以外の `high` 以下に着手・再開しない。別の PC でも同じ。`waiting`・`review`・`blocked` で手が止まっている間は数えない（上限の解除待ちの `doing` は数える）
 - **緊急・単独が無い間**: 同じ PC でも、別のリポジトリのタスクのセッションがあってよい。ただし**手を動かしているセッションは、同じ PC で同時に 1 つ**。次のタスクには、いまのタスクの手が止まって（`waiting`・`review`・`blocked`・完了・上限の解除待ち・利用者の入力待ち）から着手する（5 時間の上限で、すべてのタスクが中途半端に止まらないように）
+- **並列数を上げる期間**: `state/boost.json` の `until` が先の時刻なら、上の「同時に 1 つ」を `sessions`（2〜4）に読み替える。使用上限に余裕がある期間のためのもので、設定・解除は利用者だけ（ダッシュボード、または `boost.ps1` / `/auto-loop boost`）。緊急・単独の着手中は 1 つのまま。着手するのは、ほかのセッションが担当中のタスクと別のリポジトリのものにする（同じなら作業ツリーを分ける）。期限が過ぎた・空・読めないときは 1 つに戻る
 - 数えないもの（手待ちの時間を無駄にしないため）: 判断・回答・マージを待って止まっているタスク（`waiting` など）、利用者の入力待ちで止まっているセッション、終わったセッション・上限の解除待ちのセッションが担当している `doing`。これらは、担当を保ったまま、別のタスクに着手してよい（自動起動 `kick.ps1` の数え方と同じ。Claude Code では、一覧 `status.ps1 -Json` の `active` の `otherSessionLive` が `true` のものだけを数え、`exclusive` に緊急・単独の着手中のタスクが出る）
 - 1 つのセッションの中での委任（サブエージェント）の並列は、`maxParallel` まで。枠の残りが分からないときは 1 つずつ
 - 例外
@@ -218,4 +219,5 @@
 | 着手前の確認 | `preflight.ps1 -Project <案件>` |
 | 次にやることを決める（7 章） | `/auto-loop next`（手順。判断の材料は `status.ps1 -Json`） |
 | エージェントの一時停止（全 PC・クラウド） | `pause.ps1 -Days <n>` / `pause.ps1 -Until <yyyy-MM-dd>` / `pause.ps1 -Off` / `pause.ps1`（表示） |
+| 並列数を上げる期間（全 PC） | `boost.ps1 -Days <n> [-Sessions <2〜4>]` / `boost.ps1 -Until <yyyy-MM-dd>` / `boost.ps1 -Off` / `boost.ps1`（表示） |
 | 起動時・スリープ解除時の自動起動 | `install.ps1 -NoCopy -EnableKick [-KickIntervalMinutes <分>] [-KickPollMinutes <分>]`（止めるときは `-DisableKick`）。判断だけを見る: `kick.ps1 -DryRun`。即時実行の印の見回り: `kick-poll.ps1 -DryRun` |
