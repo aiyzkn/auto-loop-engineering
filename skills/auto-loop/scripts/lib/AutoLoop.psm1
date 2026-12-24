@@ -723,7 +723,8 @@ function Open-DesktopHandover {
 function Get-SessionChromeTasks {
     param($Marks, $Tasks, [string]$SessionId)
     if (-not $SessionId) { return @() }
-    $ids = @($Marks | Where-Object { $_.PSObject.Properties['sessionId'] -and [string]$_.sessionId -eq $SessionId } | ForEach-Object { [string]$_.task })
+    # 印が 0 件のときは、呼び出し側から $null が 1 つ渡る（StrictMode では $null の参照が失敗する）
+    $ids = @($Marks | Where-Object { $_ -and $_.PSObject.Properties['sessionId'] -and [string]$_.sessionId -eq $SessionId } | ForEach-Object { [string]$_.task })
     return @($Tasks | Where-Object { $ids -contains $_.id -and $_.chrome -and -not $_.paused -and $_.status -notin @('done', 'dropped', 'archived') } | ForEach-Object { $_.id })
 }
 

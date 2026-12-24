@@ -248,6 +248,8 @@ try {
     $marker = (Join-Path $root 'raced').Replace('\', '/')
     $hookBody = "#!/bin/sh`nif [ ! -f '$marker' ]; then`n  touch '$marker'`n  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX`n  AUTO_LOOP_HOME='$((Join-Path $root 'home-a').Replace('\', '/'))' pwsh -NoProfile -File '$((Join-Path $scripts 'claim.ps1').Replace('\', '/'))' claim $id2 >/dev/null 2>&1`nfi`nexit 0`n"
     [IO.File]::WriteAllText($hook, $hookBody, $utf8)
+    # Windows 以外の git は、実行権限の無いフックを動かさない
+    if (-not $IsWindows) { & chmod +x $hook }
     $c4 = Run 'b' 'claim.ps1' @('claim', $id2)
     Remove-Item $hook -Force
     Check 'b は競り負けて引き下がる' ($c4.Code -eq 2 -and $c4.Text -match 'pc-a-claude が担当中') $c4.Text
@@ -476,6 +478,8 @@ try {
     $tk = @(@('t-c', $true, $false, 'doing'), @('t-n', $false, $false, 'doing'), @('t-p', $true, $true, 'doing'), @('t-d', $true, $false, 'done'), @('t-o', $true, $false, 'doing')) | ForEach-Object { [pscustomobject]@{ id = $_[0]; chrome = $_[1]; paused = $_[2]; status = $_[3] } }
     $sc = @(Get-SessionChromeTasks $mk $tk 'S1') -join ','; $sc0 = @(Get-SessionChromeTasks $mk $tk '').Count
     Check 'セッションの担当のうち chrome のタスクだけを返す（一時停止・完了・別のセッションは除く）' ($sc -eq 't-c' -and $sc0 -eq 0) "$sc / $sc0"
+    $scNone = try { "$(@(Get-SessionChromeTasks $null $tk 'S1').Count)" } catch { $_.Exception.Message }
+    Check 'セッションの chrome のタスク: 進行中の印が 1 件も無くても失敗しない' ($scNone -eq '0') $scNone
     $cc = Run 'a' 'chrome-check.ps1' @('-SessionId', 'no-such-session', '-Start')
     Check 'chrome-check.ps1: 担当に chrome のタスクが無いセッションでは off（Chrome に触れない）' ($cc.Code -eq 0 -and $cc.Text -match '^off chrome=- tasks=') $cc.Text
 
@@ -1201,7 +1205,9 @@ try {
     Run 'a' 'pc-sleep-note.ps1' @('-State', 'cancel') | Out-Null
     Check 'スリープの印: cancel で消す' (-not (Get-Content $pcFile -Raw | ConvertFrom-Json).PSObject.Properties['sleepState']) (Get-Content $pcFile -Raw)
     $tN = [datetime]'2026-12-12T10:00:00'
-    Check 'スリープの印の古さ: since・plannedAt から 3 分 / 無い・読めないものは古い' (-not (Test-SleepStateStale @{ since = '2026-12-12T09:58:00+09:00' } -Now $tN) -and (Test-SleepStateStale @{ since = '2026-12-12T09:50:00+09:00' } -Now $tN) -and -not (Test-SleepStateStale @{ plannedAt = '2026-12-12T10:01:00+09:00' } -Now $tN) -and (Test-SleepStateStale @{ state = 'pending' } -Now $tN) -and -not (Test-SleepStateStale $null))
+    # 時刻は、$tN と同じく実行する PC のタイムゾーンで作る（固定の +09:00 だと、ほかのタイムゾーンで差がずれる）
+    $atN = { param([int]$Min) ([datetimeoffset]$tN.AddMinutes($Min)).ToString('yyyy-MM-ddTHH:mm:sszzz') }
+    Check 'スリープの印の古さ: since・plannedAt から 3 分 / 無い・読めないものは古い' (-not (Test-SleepStateStale @{ since = (& $atN -2) } -Now $tN) -and (Test-SleepStateStale @{ since = (& $atN -10) } -Now $tN) -and -not (Test-SleepStateStale @{ plannedAt = (& $atN 1) } -Now $tN) -and (Test-SleepStateStale @{ state = 'pending' } -Now $tN) -and -not (Test-SleepStateStale $null))
     if ($IsWindows) {
         # hold-awake.ps1: 後から起動したほうが前のものを置き換え、1 つだけ残る
         $ha = Join-Path $scripts 'hold-awake.ps1'
@@ -1560,7 +1566,9 @@ try {
     Write-Output '14. claude の場所（claudePath が無くなったときの探し直し）'
     $kitDir14 = Split-Path -Parent $PSScriptRoot
     $fakeBin = Join-Path $root 'fake-bin'; New-Item -ItemType Directory -Force -Path $fakeBin | Out-Null
-    $fakeClaude = Join-Path $fakeBin 'claude.exe'; [IO.File]::WriteAllText($fakeClaude, '')
+    # PATH から探すのは claude という名前のコマンド。Windows では claude.exe、ほかでは実行権限のある claude
+    $fakeClaude = Join-Path $fakeBin $(if ($IsWindows) { 'claude.exe' } else { 'claude' }); [IO.File]::WriteAllText($fakeClaude, '')
+    if (-not $IsWindows) { & chmod +x $fakeClaude }
     $oldPath = $env:PATH
     foreach ($rel in @('skills/auto-resume-global/scripts/auto-resume.ps1', 'skills/auto-resume-global/scripts/resume-session.ps1')) {
         $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $kitDir14 $rel), [ref]$null, [ref]$null)
