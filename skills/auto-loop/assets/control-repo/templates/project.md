@@ -17,6 +17,7 @@ default_stage: propose
 | `<main>` | `<github.com または gitlab.com>` | `<owner/repo>` | `<アカウント>` | `origin` | `main` | 例: 本流は GitLab。`github` はミラー |
 
 - 各 PC での clone の場所は、ここには書かない（PC ごとの `~/.claude/auto-loop/config.json` の `repoPaths."<案件>/<キー>"`）
+- クラウドの `cloud-claude` に任せられない案件は、備考に「クラウド: 不可（理由）」と書く。非公開のリポジトリを任せるなら、持ち主のアカウントの Claude GitHub App の対象に入れておく（[cloud-work.md](../../templates/cloud-work.md)）
 - フォークから PR を出す構成なら、備考に「push 先はフォーク `<owner/repo>`、PR の宛先は本流」と書く
 
 ## 進め方

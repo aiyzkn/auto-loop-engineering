@@ -20,10 +20,11 @@ Claude Code の定期のタスク（クラウド。旧 routines）に、この�
 | 方法 | 用意 | 届く範囲 | 切れたとき |
 |---|---|---|---|
 | A. `/web-setup`（推） | この PC のターミナルで `/web-setup` を実行し、手元の `gh` のトークン（`<GitHub のアカウント>`）を Claude のアカウントに送る | `gh` のトークンが読み書きできるリポジトリ（指令リポジトリに admin） | `gh auth status` で切れていないか見て、`! gh auth login --hostname github.com --web` → `/web-setup` をやり直す |
-| B. Claude GitHub App | https://github.com/apps/claude を `<指令リポジトリ>` だけに入れ、claude.ai の Web の初回の画面で App を許可する | App を入れたリポジトリ | GitHub の「Settings → Applications → Installed GitHub Apps」で、App の対象に `<指令リポジトリ>` が残っているか見る |
+| B. Claude GitHub App | https://github.com/apps/claude を `<指令リポジトリ>` と、作業対象の非公開リポジトリの持ち主のアカウント・組織に入れ、claude.ai の Web の初回の画面で App を許可する | 公開のリポジトリと、App を入れた非公開のリポジトリ | GitHub の「Settings → Applications → Installed GitHub Apps」で、App の対象に `<指令リポジトリ>` が残っているか見る |
 
 - commit の作者は `Claude <noreply@anthropic.com>` になる（2026-11-27 の Run now で確認。接続した GitHub のアカウントではない）。どのエージェントの書き込みかは、メッセージの `[cloud-claude]` で分ける
 - 接続が切れると、定期のタスクは最長 72 時間、実行を飛ばし、そのあと止まる。止まったら、もう一方の方法で接続し直して、定期のタスクを有効に戻す
+- 非公開のリポジトリに `repo_access_denied`・`add_repo` の拒否が出るときは、持ち主のアカウントに App を入れ、対象にそのリポジトリを選ぶ（2026-12-24 に、`/web-setup` で接続した状態で、共同編集者として書き込める個人の非公開リポジトリが拒否され、持ち主のアカウントに App を入れると通った）。案内の文は [cloud-work.md](cloud-work.md)
 - 切り替え: A が使えないときは B を入れる（逆も同じ）。定期のタスクの設定は変えなくてよい見込み（推測。どちらで接続しているかを選ぶ画面は資料に無い）
 
 ## 指示
@@ -46,7 +47,7 @@ Claude Code の定期のタスク（クラウド。旧 routines）に、この�
 4. 件ごとに:
    - 案件: 見出しの <案件> が projects/ のフォルダ名に無い（「新規」を含む）なら、起こさずに残す（PC のエージェントが利用者に確かめる）
    - 段階: 「段階:」の行が 提案だけ → propose / 実装まで → implement / マージまで → merge。無ければ propose
-   - 担当: 「担当:」の行の値。無ければ any
+   - 担当: 「担当:」の行の値。無ければ、AGENTS.md の「担当の割り当て」の基準で決める（roster.md の cloud-claude の備考が「作業: 稼働中」でなければ any。基準で決められなければ PC のエージェントの ID）
    - 優先: 緊急 → urgent / 単独 → solo / 高 → high / 普通 → normal / 低 → low。無ければ normal
    - ID: <日本時間の日付 8 桁>-<件名から作る英小文字・数字・ハイフンの短い名前（40 字まで）>。projects/*/tasks/ と projects/*/archive/ のすべてに同じ名前があれば、-2、-3 … を付ける
    - タスクファイル: templates/task.md を写し、{{id}} {{title}} {{project}} {{stage}} {{priority}} {{assignee}} を埋める。ひな形の title の "…" は残す（件名に「: 」があると、囲まないと YAML として読めない。件名の中の " は \" と書く）。{{source}} は inbox、{{now}} はいまの時刻、{{agent}} は cloud-claude、{{request}} には件の本文（見出しの次の行から、次の「## 」の見出しの前まで）をそのまま写す
