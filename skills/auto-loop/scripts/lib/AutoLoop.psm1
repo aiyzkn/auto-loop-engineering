@@ -134,6 +134,18 @@ function Invoke-Git {
     return [pscustomobject]@{ Code = $code; Out = $out; Text = ($out -join "`n") }
 }
 
+# パスの並びをファイルで渡して git を呼ぶ。引数に並べると、件数が多いとき Windows のコマンド長の上限（約 32,000 文字）で失敗する
+function Invoke-GitWithPaths {
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string[]]$GitArgs, [Parameter(Mandatory)][string[]]$Paths)
+    $f = [IO.Path]::GetTempFileName()
+    try {
+        # NUL 区切り（引用の解釈をさせない）・BOM なし
+        [IO.File]::WriteAllText($f, (($Paths -join "`0") + "`0"), [Text.UTF8Encoding]::new($false))
+        return Invoke-Git $Repo ($GitArgs + @("--pathspec-from-file=$f", '--pathspec-file-nul'))
+    }
+    finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+
 # git の失敗の文面から、直し方を 1 行で返す（分からなければ空）
 function Get-GitFailureHint {
     param([string]$Repo, [string]$Remote, [string]$Text)
@@ -477,7 +489,9 @@ function Invoke-TaskAutomation {
     $out = @($plan | ForEach-Object { "$($_.Task.id): $($_.Note)" })
     if ($NoWrite -or -not $plan.Count) { return $out }
     $nowText = $Now.ToString('yyyy-MM-ddTHH:mm:sszzz')
-    $msg = "[$me] auto: $(@($plan | ForEach-Object { "$($_.Kind) $($_.Task.id)" }) -join ', ')"
+    # 件数が多いときは、ID を並べずに種類ごとの件数にする（メッセージも引数なので、長いと失敗する）
+    $msg = "[$me] auto: " + $(if ($plan.Count -le 10) { @($plan | ForEach-Object { "$($_.Kind) $($_.Task.id)" }) -join ', ' }
+        else { @($plan | Group-Object Kind | ForEach-Object { "$($_.Name) $($_.Count) 件" }) -join ', ' })
     $lock = Enter-ControlLock $Config
     try {
         $paths = [System.Collections.Generic.List[string]]::new()
@@ -494,18 +508,18 @@ function Invoke-TaskAutomation {
             Write-LoopText $p.Task.path $text
             $rel = Get-RelPath $repo $p.Task.path
             $paths.Add($rel)
+            $ad = Invoke-Git $repo @('add', '--', $rel)
+            if ($ad.Code -ne 0) { throw "git add: $($ad.Text.Trim())" }
             if ($p.Kind -in @('done', 'archive')) {
                 $destDir = if ($p.Kind -eq 'done') { 'archive' } else { 'archived' }
                 $dest = Join-Path (Split-Path -Parent (Split-Path -Parent $p.Task.path)) "$destDir/$($p.Task.id).md"
                 New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
-                Invoke-Git $repo @('add', '--', $rel) | Out-Null
                 $mv = Invoke-Git $repo @('mv', '--', $rel, (Get-RelPath $repo $dest))
                 if ($mv.Code -ne 0) { throw "git mv: $($mv.Text.Trim())" }
                 $paths.Add((Get-RelPath $repo $dest))
             }
         }
-        Invoke-Git $repo (@('add', '-A', '--') + @($paths)) | Out-Null
-        $c = Invoke-Git $repo (@('commit', '-m', $msg, '--') + @($paths))
+        $c = Invoke-GitWithPaths $repo @('commit', '-m', $msg) @($paths)
         if ($c.Code -ne 0) { throw "commit: $($c.Text.Trim())" }
     }
     finally { Exit-ControlLock $lock }
