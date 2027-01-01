@@ -571,6 +571,17 @@ try {
     $dAArchived = Join-Path $a "projects/demo/archived/$dAId.md"
     $arch = if (Test-Path $dAArchived) { [IO.File]::ReadAllText($dAArchived, $utf8) } else { '' }
     Check 'アーカイブ: 日数に満たなければしない・満たせば archived にして archived/ に移し、ログを足し push する' (-not ($au0 -match $dAId) -and ($au2 -match $dAId) -and -not (Test-Path $dAArch) -and $arch -match '(?m)^status: archived' -and $arch -match 'アーカイブ（archived）' -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "$($au0 -join ' / ') // $($au2 -join ' / ')"
+    # 件数が多くても、コマンド長の上限（Windows で約 32,000 文字）にかからず、1 コミットで終わる（20270101-auto-archive-long-command）
+    $manyIds = @(1..300 | ForEach-Object { '20990103-many-archive-long-task-name-for-command-length-{0:d3}' -f $_ })
+    foreach ($id in $manyIds) { [IO.File]::WriteAllText((Join-Path $a "projects/demo/archive/$id.md"), "---`nid: $id`nstatus: done`nupdated: $old8`n---`n`n# 試験`n`n## ログ`n`n- x`n", $utf8) }
+    Run 'a' 'sync.ps1' @('-Message', 'many') | Out-Null
+    $manyHead = (Gx $a @('rev-parse', 'HEAD')).Text.Trim()
+    $manyErr = ''; $many = @(try { Invoke-TaskAutomation $cfgD -ArchiveAfterDays 7 } catch { $manyErr = "$_" })
+    $manyLeft = @($manyIds | Where-Object { (Test-Path (Join-Path $a "projects/demo/archive/$_.md")) -or -not (Test-Path (Join-Path $a "projects/demo/archived/$_.md")) }).Count
+    $manySubject = (Gx $a @('log', '-1', '--format=%s')).Text.Trim()
+    Check 'アーカイブ: 300 件でも 1 コミットで終わり、push して作業ツリーに変更を残さない' (-not $manyErr -and $many.Count -eq 300 -and $manyLeft -eq 0 -and $manySubject -match 'auto: archive 300 件$' -and (Gx $a @('rev-list', '--count', "$manyHead..HEAD")).Text.Trim() -eq '1' -and -not (Gx $a @('status', '--porcelain')).Text.Trim() -and (Gx $a @('ls-remote', 'origin', 'main')).Text -match (Gx $a @('rev-parse', 'HEAD')).Text.Trim()) "err=$manyErr count=$($many.Count) left=$manyLeft subject=$manySubject"
+    Remove-Item -Path (Join-Path $a 'projects/demo/archived/20990103-many-*.md')   # 後の試験が遅くならないように消す
+    Run 'a' 'sync.ps1' @('-Message', 'many cleanup') | Out-Null
     # マージ待ち（review）: PR / MR がすべてマージ済み・閉じたら、見回りが doing に戻す（20261223-loopkit-merge-status-stale）
     $rm = [ordered]@{}
     foreach ($x in @('all', 'open', 'unread', 'paused', 'other')) {
